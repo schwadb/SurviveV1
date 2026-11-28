@@ -36,13 +36,31 @@ ADMIN_PASSWORD_FILE = Path(os.environ.get(
 TIMEOUT_SERVICE_CHECK = float(os.environ.get("SURVIVE_SERVICE_CHECK_TIMEOUT", "1"))
 TIMEOUT_OLLAMA_LIST = float(os.environ.get("SURVIVE_OLLAMA_LIST_TIMEOUT", "2"))
 # 300, not 60: this is an IDLE timeout between stream chunks, and the one
-# gap that must survive is the COLD LOAD — gemma4:12b is 7.6 GB read from a
-# USB drive into RAM before the first token exists, which alone takes
-# 30-80 s on a Pi 5. At 60 s the dashboard declared the AI dead exactly and
-# only when the user picked the best model.
+# gap that must survive is the COLD LOAD — the largest tier's model is 6-8 GB
+# read from a USB drive into RAM before the first token exists, which alone
+# takes 30-80 s on a Pi 5. At 60 s the dashboard declared the AI dead exactly
+# and only when the user picked the best model.
 TIMEOUT_AI_CHAT = float(os.environ.get("SURVIVE_AI_CHAT_TIMEOUT", "300"))
 # Timeout for internal Kiwix calls; retrieval must never eat the chat budget.
 TIMEOUT_KIWIX = TIMEOUT_OLLAMA_LIST
+
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    """Read a true/false environment variable (1/true/yes/on, any case)."""
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
+# Whether the assistant's model may "think" (emit hidden reasoning tokens)
+# before answering. Ollama turns thinking ON by default for capable models
+# (Gemma 4, Qwen 3.5) when a request does not say otherwise, and the dashboard
+# shows only the answer — so on a Pi's CPU the user just watched a blank reply
+# for minutes while the model reasoned out of sight. Off by default; worth
+# enabling only when SURVIVE_OLLAMA_HOST points at a much faster machine.
+AI_THINK = _env_flag("SURVIVE_AI_THINK", default=False)
 
 # ── Misc limits ───────────────────────────────────────────────────────────────
 CACHE_TTL = 60.0  # seconds — how long content-stat / recent-file caches are valid

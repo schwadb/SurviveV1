@@ -5,7 +5,8 @@ ai_chat() first calls _retrieve_context() (Kiwix full-text search + the local
 document and drug indexes) and injects the excerpts into the system prompt via
 _build_rag_prompt(). The Ollama completion is streamed to the client as
 newline-delimited JSON. Requires gunicorn --threads (a stream holds a worker)
-and nginx proxy_buffering off on /api/ai/chat.
+and nginx proxy_buffering off on /api/ai/chat. Model "thinking" is switched
+off per request unless SURVIVE_AI_THINK is set (see settings.AI_THINK).
 """
 
 import json
@@ -19,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from flask import Blueprint, Response, jsonify, render_template, request, stream_with_context
 
 from common import _ollama_alive
-from settings import OLLAMA_BASE, TIMEOUT_AI_CHAT, TIMEOUT_OLLAMA_LIST
+from settings import AI_THINK, OLLAMA_BASE, TIMEOUT_AI_CHAT, TIMEOUT_OLLAMA_LIST
 from constants import CATEGORIES, PORT_KIWIX
 from extensions import csrf, limiter
 from search_index import (
@@ -221,6 +222,11 @@ def ai_chat():
             + [{"role": "user", "content": message}]
         ),
         "stream": True,
+        # Always explicit: when the field is omitted Ollama defaults
+        # thinking-capable models to think=true, and the reasoning tokens are
+        # never shown here (generate() forwards message.content only), so they
+        # would only cost time. False is accepted by models that cannot think.
+        "think": AI_THINK,
     }).encode()
     req = urllib.request.Request(
         f"{OLLAMA_BASE}/api/chat",

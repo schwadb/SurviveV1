@@ -49,8 +49,8 @@ BANNER
     local ram_mb
     ram_mb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
     local ram_tier
-    if (( ram_mb >= 14336 )); then ram_tier="16 GB — gemma4:12b (best quality)"
-    elif (( ram_mb >= 6144 )); then  ram_tier="8 GB  — gemma4:e4b (good quality)"
+    if (( ram_mb >= 14336 )); then ram_tier="16 GB — qwen3.5:9b (best quality)"
+    elif (( ram_mb >= 6144 )); then  ram_tier="8 GB  — qwen3.5:4b (good quality)"
     else                             ram_tier="4 GB  — gemma4:e2b (fast baseline)"
     fi
 
@@ -283,9 +283,9 @@ confirm_install() {
     local ram_mb
     ram_mb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
     local ai_model
-    if (( ram_mb >= 14336 )); then ai_model="gemma4:12b  (1-3 tok/s, highest quality)"
-    elif (( ram_mb >= 6144 )); then ai_model="gemma4:e4b  (3-5 tok/s)"
-    else                            ai_model="gemma4:e2b  (8-12 tok/s)"
+    if (( ram_mb >= 14336 )); then ai_model="qwen3.5:9b  (6.6 GB download, highest quality)"
+    elif (( ram_mb >= 6144 )); then ai_model="qwen3.5:4b  (3.3 GB download)"
+    else                            ai_model="gemma4:e2b  (4.6 GB download, ~3-5 tok/s)"
     fi
 
     if [[ "$CHOSEN_DEV" == "SKIP" ]]; then

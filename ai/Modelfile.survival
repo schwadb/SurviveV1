@@ -59,7 +59,9 @@ RESPONSE GUIDELINES:
 
 PARAMETER temperature 0.7
 PARAMETER top_p 0.9
-# gemma4:e2b weights are ~1.5 GB; 4096-token KV cache adds ~300 MB — safe on
-# 4 GB Pi 5 even with Kiwix + Kolibri running. Up to 8192 is feasible on 8 GB.
+# 4096 tokens keeps the KV cache to a few hundred MB, which every RAM tier's
+# base model can afford with Kiwix + Kolibri running. Up to 8192 is feasible on
+# 8 GB and above. (The FROM line above is only a default: setup_ollama.sh
+# rewrites it to the base model chosen for this machine.)
 PARAMETER num_ctx 4096
 PARAMETER num_predict 1024

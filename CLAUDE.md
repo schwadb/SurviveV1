@@ -65,6 +65,9 @@ The `/install-pi` skill (`.claude/skills/install-pi/SKILL.md`) contains the full
 ```bash
 bash download/download_all.sh          # download all content (takes days)
 bash ai/setup_ollama.sh                # install Ollama, pull RAM-appropriate models
+bash ai/setup_ollama.sh tier           # which base model this machine gets (and its alternate)
+bash ai/setup_ollama.sh pull-alt       # fetch the other family's model for this RAM tier
+bash ai/setup_ollama.sh bench          # tok/s of every installed model on THIS hardware
 bash ai/query.sh "How do I purify water?"   # CLI query
 bash ai/query.sh --model phi3:mini "..."    # explicit model
 bash ai/query.sh --interactive              # open chat session
@@ -120,7 +123,7 @@ Key patterns:
 - **Concurrent service checks:** `check_all_services()` uses `ThreadPoolExecutor` to probe all six backend ports in parallel. Page load cost = one `TIMEOUT_SERVICE_CHECK` period (~1 s), not N × 1 s.
 - **Rate limiting:** Flask-Limiter at 120/min default, 30/min on `/search`, 5/min on `/api/ai/chat`.
 - **CSRF:** Flask-WTF `CSRFProtect` on HTML form POSTs; `/api/ai/chat` is `@csrf.exempt` but enforces `Content-Type: application/json` (browsers cannot send that cross-origin without a CORS preflight).
-- **AI RAG + streaming:** `ai_chat()` first calls `_retrieve_context()` (Kiwix full-text search → article excerpts) and injects them into the system prompt via `_build_rag_prompt()`. The Ollama completion is streamed to the client as newline-delimited JSON (`{"sources":...}`, then `{"delta":...}`, then `{"done":...}`). Pre-stream errors keep real HTTP status codes; mid-stream failures become an `{"error":...}` line. Requires gunicorn `--threads` (a stream holds a worker) and nginx `proxy_buffering off` on `/api/ai/chat`.
+- **AI RAG + streaming:** `ai_chat()` first calls `_retrieve_context()` (Kiwix full-text search → article excerpts) and injects them into the system prompt via `_build_rag_prompt()`. The Ollama completion is streamed to the client as newline-delimited JSON (`{"sources":...}`, then `{"delta":...}`, then `{"done":...}`). Pre-stream errors keep real HTTP status codes; mid-stream failures become an `{"error":...}` line. Requires gunicorn `--threads` (a stream holds a worker) and nginx `proxy_buffering off` on `/api/ai/chat`. The payload always carries `"think": settings.AI_THINK` (default `false`): Ollama turns thinking ON for Gemma 4 / Qwen 3.5 when the field is omitted, and since only `message.content` is forwarded, hidden reasoning would just be minutes of blank screen on a Pi. `false` is accepted by models that cannot think. The CLI paths (`ai/query.sh`, `setup_ollama.sh test`) pass `--think=false` when the installed `ollama` knows the flag.
 - **Search index:** `/search` queries a SQLite **FTS5** filename index (`$STORAGE/.search_index.db`) built by a background thread (`search_index._index_refresher`, 6 h cadence, on-demand rebuild via `_trigger_index_build`). Falls back to `_search_walk()` until the index exists. Download scripts `rm` the DB on completion to force a rebuild. A second `/search` section shows in-article Kiwix hits via `_kiwix_search()`.
 - **Download progress:** `/api/downloads` (`_compute_download_status`) reads `.download_progress` (written by `download_all.sh`'s `run_category`), content sizes, and the `.logs` tail. Category ids in `constants.DOWNLOAD_CATEGORIES` **must** match the `run_category` names.
 - **One-click update:** `POST /api/update/start` launches `scripts/update_content.sh` detached (`start_new_session`); state is reconstructed from disk (`.logs/update_content.{log,pid}` + an `UPDATE_FINISHED exit=N` marker the bash wrapper appends) because gunicorn workers don't share memory. `GET /api/update/status` polls it; button UI lives in `status.html`. The refresh is gap-fill only — `download_zim` skips any title already owned (any build, any path) and enforces a 10 GB free-space margin; ZIM build upgrades stay manual (`kiwix_content.sh --update`). The same log/marker convention is reused by `_launch_detached()`/`_read_job_state()` for ZIM downloads (`ZIMDL_FINISHED`) and library rescans (`RESCAN_FINISHED`).
@@ -139,7 +142,8 @@ Environment variables the server reads at startup (all have defaults):
 | `SECRET_KEY` | auto-generated | Flask session key (persisted to `config/.secret_key`) |
 | `SURVIVE_SERVICE_CHECK_TIMEOUT` | `1` | TCP probe timeout (s) |
 | `SURVIVE_OLLAMA_LIST_TIMEOUT` | `2` | Ollama model-list fetch timeout (s) |
-| `SURVIVE_AI_CHAT_TIMEOUT` | `60` | AI chat completion timeout (s) |
+| `SURVIVE_AI_CHAT_TIMEOUT` | `300` | AI chat idle timeout between stream chunks (s); must cover a cold model load |
+| `SURVIVE_AI_THINK` | `false` | Let the model reason before answering. Only worth `true` with a fast remote `SURVIVE_OLLAMA_HOST` |
 | `SURVIVE_REPO_DIR` | `web/..` | Where the scripts live (set by `generate_services.sh` for the `/opt/survive` copy) |
 | `SURVIVE_AUTO_UPDATE_TIME` | `02:30` | Shown on the Status page; the timer itself is generated from `survive.conf` |
 | `MAP_REGION` | `""` | Shown in the maps page's setup hint |
@@ -179,19 +183,20 @@ All content under `$SURVIVE_STORAGE_PATH` (`/mnt/survive` by default):
 
 ### AI model (`ai/Modelfile.survival`)
 
-Defines the `survive` Ollama model. Currently built from `gemma4:e2b` (~1.5 GB, 8–12 tok/s on Pi 5) with a large survival-domain system prompt. `num_ctx 4096` is safe for this base model even on 4 GB Pi. To change the base model, edit the `FROM` line and re-run `bash ai/setup_ollama.sh`.
+Defines the `survive` Ollama model: a large survival-domain system prompt on top of a base model. The `FROM gemma4:e2b` line in the file is only a default — `ai/setup_ollama.sh` rewrites it at build time to the base chosen for the machine. `num_ctx 4096` keeps the KV cache small enough for every tier.
 
-Model selection rationale (Hailo-8L is vision-only — all inference is CPU):
+Base model by RAM (Hailo-8L is vision-only — all inference is CPU). Sizes are Ollama registry downloads, i.e. Q4 weights **plus** the ~0.7–1 GB vision encoder each tag bundles:
 
-| Model | RAM | Speed (Pi 5) | Tier |
-|-------|-----|--------------|------|
-| `gemma4:e2b` | ~1.5 GB | 8–12 tok/s | Baseline (all Pi 5, <6 GB) |
-| `gemma4:e4b` | ~3.5 GB | 3–5 tok/s | Mid (≥6 GB RAM) |
-| `gemma3:4b` | ~2.5 GB | 5–7 tok/s | Mid alternative |
-| `gemma3:12b-it-q4_K_M` | ~8 GB | 1–2 tok/s | Large (≥8 GB + ≥12 GB disk) |
-| `gemma4:12b` | ~7.6 GB | 1–3 tok/s | 16 GB Pi 5 (≥14 GB RAM) |
+| RAM | Base (`models_for_ram`) | Download | Alternate | Download |
+|-----|------|----------|-----------|----------|
+| < 6 GB (4 GB Pi) | `gemma4:e2b` | 4.6 GB | `qwen3.5:2b` | 2.7 GB |
+| 6–14 GB (8 GB Pi) | `qwen3.5:4b` | 3.3 GB | `gemma4:e4b` | 6.6 GB |
+| ≥ 14 GB (16 GB Pi) | `qwen3.5:9b` | 6.6 GB | `gemma4:12b` | 8.0 GB |
+| always | `llama3.2:1b` | 1.3 GB | fast fallback | |
 
-`ai/setup_ollama.sh pull_models` gates downloads by detected RAM automatically. `select_base_model()` picks the best available model at build time and patches the `FROM` line in a temp copy of `Modelfile.survival` before running `ollama create survive`.
+Why: on independent benchmarks (Artificial Analysis, non-reasoning mode) Qwen 3.5 4B/9B beat the same-tier Gemma 4 on knowledge questions (GPQA 71 vs 55 at the 8 GB tier, 79 vs 66 at 16 GB) at an equal or smaller download; Gemma follows instructions somewhat better (IFBench). At the 2B size the only published Pi 5 head-to-head had Gemma 4 E2B roughly twice as fast as Qwen 3.5 2B (~5 vs ~2 tok/s) and more accurate, so the 4 GB tier stays on Gemma. **No Pi 5 speed measurements exist for the 4B/9B pairs** — don't quote tok/s for them; `bash ai/setup_ollama.sh bench` measures the installed models on the actual board.
+
+`select_base_model()` returns `SURVIVE_AI_BASE_MODEL` from `survive.conf` when set (validated, since it is spliced into the `FROM` line), else the tier's base; `pull_models` pulls exactly that model plus the fallback. `pull-alt` fetches the tier's alternate so the two can be compared; to switch, pin it with `SURVIVE_AI_BASE_MODEL` and re-run `bash ai/setup_ollama.sh setup`. The read-only `tier [ram_mb]` subcommand prints `<base> <alternate>` and is what `tests/test_ai_models.py` exercises. The tier labels shown by `install/wizard.sh` are plain strings — keep them in sync with `models_for_ram`.
 
 ### Systemd (`systemd/*.service`)
 
