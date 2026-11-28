@@ -21,11 +21,14 @@ Confirm the user has:
 
 RAM determines the AI model tier selected automatically at install:
 
-| RAM | Model | Speed |
-|-----|-------|-------|
-| < 6 GB | gemma4:e2b | fastest |
-| ≥ 6 GB | gemma4:e4b | balanced |
-| ≥ 14 GB | gemma4:12b | best quality, ~1–3 tok/s |
+| RAM | Model | Download | Alternate (`setup_ollama.sh pull-alt`) |
+|-----|-------|----------|-----------|
+| < 6 GB | gemma4:e2b | 4.6 GB | qwen3.5:2b |
+| ≥ 6 GB | qwen3.5:4b | 3.3 GB | gemma4:e4b |
+| ≥ 14 GB | qwen3.5:9b | 6.6 GB | gemma4:12b |
+
+Pin a different base with `SURVIVE_AI_BASE_MODEL` in `config/survive.conf`;
+compare models on the actual Pi with `bash ai/setup_ollama.sh bench`.
 
 ## Phase 1 — Flash the OS
 
@@ -72,7 +75,7 @@ missing, clones the repo, then `exec`s into the interactive wizard with sudo.
 4. **Map region** — advise picking the user's region (e.g. north-america)
    over `world` unless they need global coverage; saves ~50 GB.
 5. **Summary** — review, confirm; software install runs 15–30 min.
-6. **AI model pull** — recommend yes (~8 GB for gemma4:12b on a 16 GB Pi).
+6. **AI model pull** — recommend yes (~8 GB for qwen3.5:9b plus the fallback on a 16 GB Pi).
 
 ## Phase 4 — Content download (separate, long-running)
 
@@ -148,7 +151,7 @@ git -C ~/SurviveV1 pull && make start  # update the software
 | "Storage drive not mounted" banner | `lsblk`, then `sudo mount /mnt/survive`; check /etc/fstab entry |
 | Service down | logs in `/tmp/*.log` or `journalctl -u survive-dashboard` |
 | survive.local unreachable | use IP; mDNS needs Avahi (installed by default on Pi OS) |
-| AI slow | expected — CPU inference; switch model dropdown to gemma4:e4b or e2b |
+| AI slow | expected — CPU inference; switch the model dropdown to llama3.2:1b, and check `SURVIVE_AI_THINK` is not `true` |
 | AI errors | `curl localhost:11434/api/tags` — is Ollama up? `ollama list` — model pulled? |
 | Download stalls | Ctrl+C then rerun with `--resume`; set SURVIVE_BANDWIDTH_LIMIT |
 | Disk full mid-download | disable categories in survive.conf, delete partials, `--resume` |

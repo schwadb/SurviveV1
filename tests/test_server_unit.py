@@ -5,6 +5,7 @@ No network, no Ollama, no Kiwix — everything external is either avoided or
 exercised through failure paths.
 """
 
+import json
 import re
 import sqlite3
 import subprocess
@@ -269,6 +270,87 @@ def test_chat_bad_history_400(client):
         json={"message": "hi", "history": [{"role": "system", "content": "x"}]},
     )
     assert resp.status_code == 400
+
+
+# ── Thinking is switched off per request ───────────────────────────────────────
+# Ollama defaults thinking-capable models to think=true when the field is
+# omitted, and the dashboard never shows reasoning tokens — so the payload must
+# always say so explicitly.
+
+class _FakeUpstream:
+    """Stands in for the streaming urllib response from Ollama's /api/chat."""
+
+    def __init__(self, chunks):
+        self._lines = [json.dumps(c).encode() + b"\n" for c in chunks]
+        self.closed = False
+
+    def __iter__(self):
+        return iter(self._lines)
+
+    def close(self):
+        self.closed = True
+
+
+def _chat_via_fake_ollama(ai, client, monkeypatch, chunks):
+    """POST one chat message with Ollama and retrieval faked out. Returns
+    (payload sent to Ollama, parsed NDJSON lines of our response, upstream)."""
+    captured = {}
+    upstream = _FakeUpstream(chunks)
+
+    def fake_urlopen(req, timeout=None):  # pylint: disable=unused-argument
+        captured["payload"] = json.loads(req.data)
+        return upstream
+
+    monkeypatch.setattr(ai, "_retrieve_context", lambda query: [])
+    monkeypatch.setattr(ai.urllib.request, "urlopen", fake_urlopen)
+    resp = client.post("/api/ai/chat", json={"message": "How do I boil water?"})
+    assert resp.status_code == 200
+    lines = [json.loads(ln) for ln in resp.get_data(as_text=True).splitlines() if ln.strip()]
+    return captured["payload"], lines, upstream
+
+
+def test_chat_sends_think_false_by_default(ai, client, monkeypatch):
+    payload, lines, upstream = _chat_via_fake_ollama(ai, client, monkeypatch, [
+        {"message": {"role": "assistant", "content": "Boil it "}},
+        {"message": {"role": "assistant", "content": "for one minute."}, "done": True},
+    ])
+    assert payload["think"] is False          # present AND false, never omitted
+    assert payload["stream"] is True
+    assert [ln["delta"] for ln in lines if "delta" in ln] == ["Boil it ", "for one minute."]
+    assert lines[0] == {"sources": []}
+    assert lines[-1]["done"] is True
+    assert upstream.closed
+
+
+def test_chat_think_follows_setting_and_hides_reasoning(ai, client, monkeypatch):
+    monkeypatch.setattr(ai, "AI_THINK", True)
+    payload, lines, _ = _chat_via_fake_ollama(ai, client, monkeypatch, [
+        {"message": {"role": "assistant", "content": "", "thinking": "Let me reason..."}},
+        {"message": {"role": "assistant", "content": "Answer."}, "done": True},
+    ])
+    assert payload["think"] is True
+    # Reasoning chunks carry no content and must never reach the browser.
+    assert [ln["delta"] for ln in lines if "delta" in ln] == ["Answer."]
+    assert "reason" not in json.dumps(lines)
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("", False), ("false", False), ("0", False), ("no", False), ("garbage", False),
+    ("true", True), ("TRUE", True), ("1", True), ("yes", True), (" on ", True),
+])
+def test_env_flag_parsing(cfg, monkeypatch, raw, expected):
+    monkeypatch.setenv("SURVIVE_TEST_FLAG", raw)
+    assert cfg._env_flag("SURVIVE_TEST_FLAG") is expected
+
+
+def test_env_flag_unset_uses_default(cfg, monkeypatch):
+    monkeypatch.delenv("SURVIVE_TEST_FLAG", raising=False)
+    assert cfg._env_flag("SURVIVE_TEST_FLAG") is False
+    assert cfg._env_flag("SURVIVE_TEST_FLAG", default=True) is True
+
+
+def test_think_is_off_by_default(cfg):
+    assert cfg.AI_THINK is False
 
 
 def test_files_traversal_403(client):

@@ -45,6 +45,21 @@ VIDEO_QUALITY="720"
 # ── AI model preference ────────────────────────────────────────────────────────
 SURVIVE_AI_MODEL="survive"
 
+# Base model the `survive` assistant is built from. Leave unset to pick by RAM
+# (ai/setup_ollama.sh):  < 6 GB gemma4:e2b · 6-14 GB qwen3.5:4b · >= 14 GB qwen3.5:9b
+# Uncomment to pin another one — e.g. the Gemma alternate for your tier
+# (gemma4:e4b on an 8 GB Pi, gemma4:12b on a 16 GB Pi) — then re-run
+#   bash ai/setup_ollama.sh setup
+# To compare candidates on YOUR hardware before deciding:
+#   bash ai/setup_ollama.sh pull-alt && bash ai/setup_ollama.sh bench
+# SURVIVE_AI_BASE_MODEL="gemma4:e4b"
+
+# Let the model "think" (hidden reasoning) before it answers. Keep this false on
+# a Pi: the reasoning is never shown and costs minutes of CPU per question.
+# Worth "true" only when SURVIVE_OLLAMA_HOST below points at a faster machine.
+# After changing it:  sudo bash scripts/generate_services.sh
+SURVIVE_AI_THINK="false"
+
 # Point the dashboard at a REMOTE Ollama server instead of the local one, so a
 # more powerful x86 mini-PC can do inference while the Pi stays the always-on
 # node. Leave blank to use the Pi's own Ollama. On the satellite box run Ollama
@@ -102,8 +117,8 @@ SURVIVE_BANDWIDTH_LIMIT="0"
 SURVIVE_SERVICE_CHECK_TIMEOUT="1"   # port reachability check
 SURVIVE_OLLAMA_LIST_TIMEOUT="2"     # fetching model list from Ollama
 # AI chat streams token-by-token, so this is an IDLE timeout between chunks —
-# not a cap on total answer length. It must cover the model COLD LOAD (7.6 GB
-# from USB for gemma4:12b: 30-80 s on a Pi 5), hence 300.
+# not a cap on total answer length. It must cover the model COLD LOAD (6-8 GB
+# from USB for the 16 GB tier's model: 30-80 s on a Pi 5), hence 300.
 # NOTE: the dashboard runs under systemd and does NOT read this file; this
 # value only affects manual runs. The systemd default is baked into server.py.
 SURVIVE_AI_CHAT_TIMEOUT="300"

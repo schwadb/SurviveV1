@@ -31,6 +31,15 @@ if ! curl -sf http://localhost:11434 &>/dev/null; then
     sleep 3
 fi
 
+# ── No hidden reasoning ───────────────────────────────────────────────────────
+# Gemma 4 / Qwen 3.5 "think" before answering by default, which costs minutes
+# of CPU on a Pi. Ollama builds older than the flag reject it, so probe first.
+# (In an interactive session, /set think turns it back on.)
+THINK_ARGS=()
+if ollama run --help 2>&1 | grep -q -- '--think'; then
+    THINK_ARGS=(--think=false)
+fi
+
 # ── Fallback model if 'survive' not installed ──────────────────────────────────
 if ! ollama list 2>/dev/null | grep -q "^${MODEL}"; then
     # Try to find any installed model
@@ -78,7 +87,7 @@ if [[ "$INTERACTIVE" == "true" ]] || [[ -z "${QUERY:-}" ]]; then
     echo "SurviveV1 AI Assistant (model: $MODEL)"
     echo "Type 'exit' or Ctrl+C to quit"
     echo ""
-    exec ollama run "$MODEL"
+    exec ollama run "$MODEL" "${THINK_ARGS[@]}"
 fi
 
 # ── Single query ──────────────────────────────────────────────────────────────
@@ -98,4 +107,4 @@ Using the excerpts above where relevant, answer concisely: ${QUERY}"
 else
     PROMPT="$QUERY"
 fi
-ollama run "$MODEL" "$PROMPT"
+ollama run "$MODEL" "${THINK_ARGS[@]}" "$PROMPT"
