@@ -45,22 +45,46 @@ _space_ok() {  # _space_ok <need-bytes>
 
 _is_zip() { [[ "$(head -c 2 "$1" 2>/dev/null)" == "PK" ]]; }
 
+# Overridable so the tests can serve a manifest and partitions from disk.
+MANIFEST_URL="${SURVIVE_OPENFDA_MANIFEST_URL:-https://api.fda.gov/download.json}"
+PARTITION_PREFIX="${SURVIVE_OPENFDA_PARTITION_PREFIX:-https://download.open.fda.gov/}"
+
 info "Fetching the openFDA drug-label file list..."
-MANIFEST=$(curl -sSL --max-time 60 "https://api.fda.gov/download.json") \
-    || { warn "Could not reach api.fda.gov"; exit 1; }
+MANIFEST_FILE=$(mktemp)
+trap 'rm -f "$MANIFEST_FILE"' EXIT
+curl -fsSL --retry 3 --max-time 60 "$MANIFEST_URL" -o "$MANIFEST_FILE" \
+    || { warn "Could not reach $MANIFEST_URL (is this Pi online?)"; exit 1; }
 
 # Extract the partition URLs (drug/label section).
-mapfile -t URLS < <(python3 -c "
-import json,sys
-d=json.loads(sys.argv[1])
-for p in d['results']['drug']['label']['partitions']:
-    print(p['file'])
-" "$MANIFEST" 2>/dev/null)
+#
+# The manifest goes to python on STDIN, never as a command-line argument: it
+# lists every openFDA dataset and is ~600 KB, and Linux refuses any single
+# argument over 128 KB ("Argument list too long"). Passed as an argument, with
+# stderr hidden, that looked like "No partitions found" on every run.
+# Only https zips from openFDA's own download host are accepted, since each
+# URL is handed straight to curl.
+PARSE_ERR=$(mktemp)
+mapfile -t URLS < <(python3 -c '
+import json, sys
+prefix = sys.argv[1]
+data = json.load(sys.stdin)
+for part in data["results"]["drug"]["label"]["partitions"]:
+    url = str(part.get("file", ""))
+    if url.startswith(prefix) and url.endswith(".zip") and not any(c.isspace() for c in url):
+        print(url)
+' "$PARTITION_PREFIX" < "$MANIFEST_FILE" 2>"$PARSE_ERR")
 
 if [[ ${#URLS[@]} -eq 0 ]]; then
-    warn "No partitions found in the openFDA manifest — aborting"
+    warn "No drug-label partitions found in the openFDA file list — aborting"
+    if [[ -s "$PARSE_ERR" ]]; then
+        warn "The list could not be read: $(tail -1 "$PARSE_ERR")"
+    else
+        warn "openFDA may have changed its format ($(wc -c < "$MANIFEST_FILE") bytes received from $MANIFEST_URL)."
+    fi
+    rm -f "$PARSE_ERR"
     exit 1
 fi
+rm -f "$PARSE_ERR"
 info "openFDA lists ${#URLS[@]} partitions (~1.8 GB total)."
 
 for url in "${URLS[@]}"; do
