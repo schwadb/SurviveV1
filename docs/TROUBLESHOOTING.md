@@ -19,6 +19,7 @@ Symptoms it explains directly:
 | Status tab slow or never loads | Fixed in current code (the page no longer waits for a scan of the drive). Run `bash scripts/update.sh`. |
 | Drugs tab shows a server error | The drug index file is damaged. Current code says so on the page; rebuild with `python3 scripts/build_drug_index.py`. |
 | Wikipedia / Education / Videos tabs do not open | Those are separate services on ports 8081 / 8082 / 8096. The doctor shows which is down and why (often a service file pointing at a program in the wrong folder — `sudo bash scripts/generate_services.sh` rewrites them). |
+| Red banner "storage drive is read-only", or errors ending `read-only file system` | See **Storage drive is read-only** below. This one breaks many things at once: AI model downloads, notes, pins, and Kolibri and Jellyfin, which must write to the drive to start. |
 | Changes do not appear after `git pull` | The dashboard runs from a copy in `/opt/survive`. `bash scripts/update.sh` deploys and restarts it, and the doctor confirms the running build. |
 
 ## Log Locations
@@ -120,6 +121,64 @@ tail -f /var/log/survive_ollama.log
 - No models installed — run `bash ai/setup_ollama.sh`
 - Ollama not running — `sudo systemctl start ollama`
 - Model too large for RAM — use `tinyllama` (637 MB) or `phi3:mini` (2.3 GB) on Pi5 4GB
+
+---
+
+## Storage drive is read-only
+
+**Symptom:** a red banner on the dashboard; errors ending `read-only file system`
+(for example from `ollama pull`); notes and map pins will not save; Kolibri
+(Education) and Jellyfin (Videos) will not start.
+
+**What it means:** Linux switches a filesystem to read-only by itself when it
+hits a disk error, to stop the damage spreading. Your content is usually
+intact — reads still work — but nothing can be written until the drive is
+checked. Find the cause *before* repairing: the fix for a one-off unclean
+shutdown is different from the fix for a failing drive or weak power supply.
+
+**1. Look (these change nothing):**
+
+```bash
+findmnt /mnt/survive
+sudo dmesg | grep -iE 'ext4|i/o error|remount|usb.*(reset|disconnect)|voltage' | tail -30
+vcgencmd get_throttled
+```
+
+- `findmnt`: OPTIONS beginning `ro` confirms it. Note SOURCE (e.g. `/dev/sda1`)
+  and FSTYPE (e.g. `ext4`) — you need both below.
+- `dmesg` shows why:
+  - `EXT4-fs error ... Remounting filesystem read-only` and nothing else: the
+    filesystem is inconsistent, typically after power was cut. Go to step 2.
+  - `I/O error`, or `usb ... reset` / `disconnect`: the drive dropped out.
+    Fix the cause first — reseat or replace the cable, use a USB 3 (blue) port,
+    give the drive its own power — **then** step 2. If it keeps happening the
+    drive itself is failing: copy off anything irreplaceable.
+- `vcgencmd get_throttled`: anything other than `0x0` means the Pi has been
+  short of power, the classic reason a USB drive drops out. Use the official
+  27 W (5 V / 5 A) supply.
+
+**2. Repair (ext4):** stop everything using the drive, unmount, check, remount.
+Replace `/dev/sda1` with the SOURCE from step 1.
+
+```bash
+sudo systemctl stop survive-dashboard kiwix kolibri jellyfin calibre-web ollama martin-tiles survive-meshtastic survive-meshcore
+sudo umount /mnt/survive
+sudo fsck -f /dev/sda1          # answer y to the fixes it proposes
+sudo mount /mnt/survive
+touch /mnt/survive/.write_test && rm /mnt/survive/.write_test && echo "writable again"
+bash scripts/update.sh --no-pull
+```
+
+- `umount` says *target is busy*: something still has a file open.
+  `sudo fuser -vm /mnt/survive` lists what; stop it and retry.
+- FSTYPE is `exfat`: use `sudo fsck.exfat -y /dev/sda1`. `ntfs`: `sudo ntfsfix /dev/sda1`.
+- Do **not** just reboot to clear it: if the automatic check at boot finds
+  something it will not fix unattended, a Pi with no screen attached stops in
+  emergency mode and drops off the network.
+
+**3. If it comes back:** it is hardware — power supply, cable, enclosure or the
+drive. `sudo apt install smartmontools && sudo smartctl -a /dev/sda` reports the
+drive's own health counters.
 
 ---
 

@@ -26,6 +26,13 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_DIR"
 OPT_DIR="${SURVIVE_OPT_DIR:-/opt/survive}"
+_CONF="$REPO_DIR/config/survive.conf"
+[[ -f "$_CONF" ]] || _CONF="${_CONF}.example"
+# shellcheck disable=SC1090
+[[ -f "$_CONF" ]] && source "$_CONF"
+STORAGE_PATH="${SURVIVE_STORAGE_PATH:-/mnt/survive}"
+# shellcheck source=scripts/lib_storage.sh
+source "$REPO_DIR/scripts/lib_storage.sh"
 
 PULL=true; MODELS=true
 for arg in "$@"; do
@@ -79,6 +86,17 @@ else
     ok "skipped (--no-pull); using $(git rev-parse --short HEAD 2>/dev/null || echo 'this folder')"
 fi
 BUILD="$(git rev-parse --short HEAD 2>/dev/null || date +%Y%m%d%H%M%S)"
+
+# A read-only storage drive does not stop the dashboard being updated (that
+# lives on the system disk), but nothing can be downloaded or built onto it.
+# Say so now, before a multi-gigabyte model download that can only fail.
+STORAGE_RO=false
+if storage_is_readonly "$STORAGE_PATH"; then
+    STORAGE_RO=true
+    echo ""
+    echo -e "${RED}!! $(storage_readonly_help "$STORAGE_PATH" | sed '2,$s/^/   /')${NC}"
+    echo "   Continuing with the steps that do not need the drive; the AI step will be skipped."
+fi
 
 # ── 2. Deploy the dashboard ───────────────────────────────────────────────────
 step 2 "Copying the dashboard to $OPT_DIR/web"
@@ -166,6 +184,9 @@ fi
 step 6 "AI assistant"
 if [[ "$MODELS" != "true" ]]; then
     ok "skipped (--no-models)"
+elif [[ "$STORAGE_RO" == "true" ]]; then
+    warn "skipped: the storage drive is read-only, so no model can be downloaded or built."
+    warn "After repairing the drive, run: bash scripts/update.sh --no-pull"
 elif ! command -v ollama >/dev/null; then
     warn "ollama is not installed; skipping."
 else

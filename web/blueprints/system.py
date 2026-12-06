@@ -35,6 +35,7 @@ from common import (
     get_recent_downloads,
     get_storage_info,
     is_admin,
+    storage_is_readonly,
     storage_scan_ready,
 )
 from settings import OLLAMA_IS_REMOTE, REPO_DIR, STORAGE_PATH
@@ -86,7 +87,7 @@ def api_status():
     """System status API endpoint."""
     svc = check_all_services()
     return jsonify({
-        "storage": get_storage_info(),
+        "storage": {**get_storage_info(), "read_only": storage_is_readonly()},
         "services": {name: {"running": v["running"], "port": v["port"]} for name, v in svc.items()},
         "content": get_content_stats(),
         # False until the first storage scan since startup finishes; counts

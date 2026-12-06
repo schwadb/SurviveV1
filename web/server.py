@@ -19,7 +19,7 @@ from flask import Flask, render_template, request
 from flask.wrappers import Request
 
 from blueprints import ALL_BLUEPRINTS
-from common import admin_configured, is_admin, warm_storage_scan
+from common import admin_configured, is_admin, storage_is_readonly, warm_storage_scan
 from settings import CAPTIVE_HOSTS, STORAGE_MOUNTED, TIMEOUT_AI_CHAT, WEB_DIR
 from constants import (
     PORT_CALIBRE,
@@ -131,6 +131,7 @@ def _inject_globals():
         "PORT_MESHCORE": PORT_MESHCORE,
         "PORT_OLLAMA": PORT_OLLAMA,
         "storage_mounted": STORAGE_MOUNTED,
+        "storage_readonly": storage_is_readonly(),
         "now": datetime.now(),
         "TIMEOUT_AI_CHAT": TIMEOUT_AI_CHAT,
         # True when viewed inside a captive-portal mini-browser (the OS probe

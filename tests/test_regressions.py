@@ -358,3 +358,25 @@ def test_health_reports_the_running_build(client, cfg):
     body = client.get("/health").get_json()
     assert body["status"] == "ok"
     assert body["build"] == cfg.BUILD_ID
+
+
+# ── "Lots of features stopped working" — the storage drive went read-only ──────
+# Linux remounts a filesystem read-only after a disk error. Reads still work,
+# so the dashboard looked healthy while every save failed and nothing said why.
+
+def test_read_only_drive_shows_a_banner_and_is_reported(common, client, monkeypatch):
+    assert b"storage drive is read-only" not in client.get("/").data
+    assert client.get("/api/status").get_json()["storage"]["read_only"] is False
+
+    monkeypatch.setattr(common.os, "access", lambda path, mode: False)
+    for path in ("/", "/status", "/notes", "/ai", "/drugs"):
+        page = client.get(path)
+        assert page.status_code == 200, path
+        assert b"storage drive is read-only" in page.data, path
+        assert b"scripts/doctor.sh" in page.data
+    assert client.get("/api/status").get_json()["storage"]["read_only"] is True
+
+
+def test_missing_storage_is_not_called_read_only(common, monkeypatch, tmp_path):
+    monkeypatch.setattr(common, "STORAGE_PATH", tmp_path / "not-there")
+    assert common.storage_is_readonly() is False

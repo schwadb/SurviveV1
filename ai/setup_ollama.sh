@@ -20,6 +20,26 @@ info()    { echo -e "${BLUE}[OLLAMA]${NC} $*"; }
 success() { echo -e "${GREEN}[OLLAMA]${NC} $*"; }
 warn()    { echo -e "${YELLOW}[OLLAMA]${NC} $*"; }
 
+# shellcheck source=scripts/lib_storage.sh
+source "$REPO_DIR/scripts/lib_storage.sh"
+
+# Stop BEFORE downloading gigabytes that cannot be saved. `ollama pull` fetches
+# every layer and only then fails writing the manifest, so without this check
+# a read-only drive costs a full download per model and ends with a message
+# about disk space.
+require_writable_models_dir() {
+    if mkdir -p "$MODELS_DIR" 2>/dev/null && [[ -w "$MODELS_DIR" ]]; then
+        return 0
+    fi
+    if storage_is_readonly "$STORAGE_PATH"; then
+        storage_readonly_help "$STORAGE_PATH" | while IFS= read -r line; do warn "$line"; done
+    else
+        warn "Cannot write to $MODELS_DIR (owner: $(stat -c '%U' "$MODELS_DIR" 2>/dev/null || echo '?'), you: $(id -un))."
+        warn "Is the storage drive mounted? Check with: findmnt $STORAGE_PATH"
+    fi
+    exit 1
+}
+
 # ── Detect total RAM in MB (used to gate model selection) ─────────────────────
 # SURVIVE_RAM_MB overrides detection — for containers and VMs whose
 # /proc/meminfo reports the host's memory rather than their own limit.
@@ -212,7 +232,7 @@ pull_one() {
     if OLLAMA_MODELS="$MODELS_DIR" ollama pull "$model"; then
         success "$model downloaded"
     else
-        warn "$model failed -- check disk space"
+        warn "$model failed -- see the error above (no internet, disk full, or the drive is not writable)"
     fi
 }
 
@@ -415,7 +435,8 @@ main() {
     # `tier` only reports the choice; everything else works in the models dir.
     case "$cmd" in
         tier|budget) ;;
-        *) mkdir -p "$MODELS_DIR" ;;
+        setup|pull|pull-all|pull-alt) require_writable_models_dir ;;
+        *) mkdir -p "$MODELS_DIR" 2>/dev/null || true ;;
     esac
     case "$cmd" in
         setup)

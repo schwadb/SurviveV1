@@ -185,6 +185,17 @@ def _safe_walk(root: Path):
                 yield Path(dirpath) / name
 
 
+def storage_is_readonly() -> bool:
+    """True when the storage root exists but cannot be written — in practice
+    a drive Linux remounted read-only after a disk error. Everything still
+    reads, so pages load while every save fails; the banner in base.html is
+    how a person finds out. One access(2) call, cheap enough per request."""
+    try:
+        return STORAGE_PATH.is_dir() and not os.access(STORAGE_PATH, os.W_OK)
+    except OSError:
+        return False
+
+
 def get_storage_info():
     """Return disk usage for the storage path."""
     try:

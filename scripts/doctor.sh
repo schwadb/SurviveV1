@@ -20,6 +20,8 @@ _CONF="$REPO_DIR/config/survive.conf"
 [[ -f "$_CONF" ]] && source "$_CONF"
 
 STORAGE_PATH="${SURVIVE_STORAGE_PATH:-/mnt/survive}"
+# shellcheck source=scripts/lib_storage.sh
+source "$REPO_DIR/scripts/lib_storage.sh"
 DASH="${SURVIVE_DASHBOARD_URL:-http://127.0.0.1:8080}"
 OLLAMA_URL="${SURVIVE_OLLAMA_HOST:-http://127.0.0.1:11434}"
 
@@ -75,6 +77,18 @@ if (( avail_mb < 300 )); then
     bad "Only ${avail_mb} MB of memory is available — everything will crawl" \
         "sudo systemctl restart ollama   # frees a loaded AI model"
 fi
+# Under-voltage is the classic cause of a USB drive dropping out mid-write.
+if have vcgencmd; then
+    throttled=$(vcgencmd get_throttled 2>/dev/null | sed -n 's/.*=//p')
+    if [[ -n "$throttled" && "$throttled" != "0x0" ]]; then
+        if (( throttled & 0x1 )); then
+            bad "The Pi is under-voltage RIGHT NOW (get_throttled=$throttled) — USB drives disconnect and corrupt under this" \
+                "use the official 27 W (5 V / 5 A) power supply; power the drive from a powered hub if it has no supply of its own"
+        elif (( throttled & 0x10000 )); then
+            note "under-voltage has occurred since boot (get_throttled=$throttled) — a weak power supply can make the USB drive drop out"
+        fi
+    fi
+fi
 oom=$(jctl -k -b --no-pager | grep -ci 'out of memory\|oom-kill' || true)
 if [[ "${oom:-0}" =~ ^[0-9]+$ ]] && (( oom > 0 )); then
     bad "The kernel killed processes for lack of memory $oom time(s) since boot" \
@@ -96,7 +110,22 @@ if mountpoint -q "$STORAGE_PATH" 2>/dev/null || [[ -d "$STORAGE_PATH/zim" ]]; th
     (( st_free_mb < 5120 )) && bad "The storage drive has only ${st_free_mb} MB free" \
         "bash ai/setup_ollama.sh check   # then 'ollama rm <model>' for ones marked TOO LARGE"
     mountpoint -q "$STORAGE_PATH" 2>/dev/null || note "$STORAGE_PATH is a plain folder, not a mounted drive"
-    [[ -w "$STORAGE_PATH" ]] || note "$STORAGE_PATH is not writable by $(id -un)"
+    if storage_is_readonly "$STORAGE_PATH"; then
+        # The single most disruptive state there is: everything still reads,
+        # so pages load, while every write fails and write-dependent services
+        # (Kolibri, Jellyfin) cannot start.
+        bad "The storage drive is mounted READ-ONLY ($(storage_mount_source "$STORAGE_PATH")) — nothing can be saved: AI model downloads, notes, map pins and indexes fail, and Kolibri and Jellyfin cannot start" \
+            "see \"Storage drive is read-only\" in docs/TROUBLESHOOTING.md — find the cause before repairing"
+        why=$(jctl -k -b --no-pager | grep -iE 'remounting filesystem read-only|EXT4-fs (error|warning)|I/O error|exFAT-fs.*error|FAT-fs.*error|ntfs.*(dirty|error)|usb.*(reset|disconnect)|under-?voltage' | tail -6)
+        if [[ -n "$why" ]]; then
+            echo "    kernel log (why it happened):"
+            printf '%s\n' "$why" | sed 's/^/        /'
+        else
+            echo "    no cause in this boot's kernel log readable without sudo; run: sudo dmesg | grep -iE 'ext4|i/o error|remount|usb|voltage' | tail -30"
+        fi
+    elif [[ ! -w "$STORAGE_PATH" ]]; then
+        note "$STORAGE_PATH is not writable by $(id -un)"
+    fi
 else
     bad "Storage drive is not mounted at $STORAGE_PATH" "sudo mount $STORAGE_PATH"
 fi
@@ -264,7 +293,13 @@ else
         local_i=$((local_i + 1))
     done
     echo ""
-    echo "  Most of these are repaired by:  bash scripts/update.sh"
+    if storage_is_readonly "$STORAGE_PATH"; then
+        echo "  Repair the READ-ONLY storage drive first (docs/TROUBLESHOOTING.md,"
+        echo "  \"Storage drive is read-only\") — several other items above are caused by it."
+        echo "  Then run:  bash scripts/update.sh --no-pull"
+    else
+        echo "  Most of these are repaired by:  bash scripts/update.sh"
+    fi
 fi
 return "${#PROBLEMS[@]}"
 }
