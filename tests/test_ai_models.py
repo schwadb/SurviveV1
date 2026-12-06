@@ -21,45 +21,99 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _tier(ram_mb, **env):
-    clean = {k: v for k, v in os.environ.items() if k != "SURVIVE_AI_BASE_MODEL"}
+def _run(*args, **env):
+    clean = {k: v for k, v in os.environ.items()
+             if k not in ("SURVIVE_AI_BASE_MODEL", "SURVIVE_RAM_MB")}
     result = subprocess.run(
-        ["bash", str(SCRIPT), "tier", str(ram_mb)],
+        ["bash", str(SCRIPT), *[str(a) for a in args]],
         capture_output=True, text=True, check=True, timeout=30,
         env={**clean, **env},
     )
     return result.stdout.split(), result.stderr
 
 
+def _tier(ram_mb, **env):
+    return _run("tier", ram_mb, **env)
+
+
+# Real resident memory of each tier model (MB, Ollama 0.40, num_ctx 4096).
+# Duplicated from model_need_mb() on purpose: the point of the tests below is
+# that the tier table can never again hand a Pi a model it cannot hold.
+NEEDS = {"gemma3:1b": 1222, "llama3.2:1b": 1908, "qwen3.5:2b-q4_K_M": 2472,
+         "qwen3.5:4b": 4081, "gemma4:e2b": 5100, "qwen3.5:9b": 6697, "gemma4:12b": 9826}
+
+
 @pytest.mark.parametrize("ram_mb,base,alternate", [
-    (3800, "gemma4:e2b", "qwen3.5:2b"),     # 4 GB Pi 5
-    (6143, "gemma4:e2b", "qwen3.5:2b"),     # just under the 8 GB tier
-    (6144, "qwen3.5:4b", "gemma4:e4b"),
-    (7900, "qwen3.5:4b", "gemma4:e4b"),     # 8 GB Pi 5 reports ~7.9 GB
-    (14335, "qwen3.5:4b", "gemma4:e4b"),
+    (3792, "qwen3.5:2b-q4_K_M", "gemma3:1b"),   # 4 GB Pi 4/5 (smallest MemTotal seen)
+    (4045, "qwen3.5:2b-q4_K_M", "gemma3:1b"),
+    (6143, "qwen3.5:2b-q4_K_M", "gemma3:1b"),   # just under the 8 GB tier
+    (6144, "qwen3.5:4b", "gemma4:e2b"),
+    (7900, "qwen3.5:4b", "gemma4:e2b"),         # 8 GB Pi 5 reports ~7.9 GB
+    (14335, "qwen3.5:4b", "gemma4:e2b"),
     (14336, "qwen3.5:9b", "gemma4:12b"),
-    (15900, "qwen3.5:9b", "gemma4:12b"),    # 16 GB Pi 5
+    (15900, "qwen3.5:9b", "gemma4:12b"),        # 16 GB Pi 5
 ])
 def test_ram_tiers(ram_mb, base, alternate):
     models, _ = _tier(ram_mb)
     assert models == [base, alternate]
 
 
+@pytest.mark.parametrize("ram_mb", [3792, 4045, 7900, 8053, 15900, 16218])
+def test_tier_models_fit_the_memory_ceiling(ram_mb):
+    """The regression that broke real Pis: every tier's base, alternate and
+    the fallback must fit under the ceiling ollama.service is given, with room
+    to spare — otherwise the model is killed while loading."""
+    budget = int(_run("budget", ram_mb)[0][0])
+    base, alternate = _tier(ram_mb)[0]
+    for model in (base, alternate, "llama3.2:1b"):
+        assert NEEDS[model] + 256 <= budget, f"{model} does not fit a {ram_mb} MB machine"
+
+
+@pytest.mark.parametrize("ram_mb,old_default", [(3792, "gemma4:e2b"), (7900, "gemma4:e4b")])
+def test_old_defaults_are_recognised_as_too_big(ram_mb, old_default):
+    need = {"gemma4:e2b": 5100, "gemma4:e4b": 7310}[old_default]
+    assert need > int(_run("budget", ram_mb)[0][0])
+
+
+def test_ram_override_env():
+    assert _run("tier", SURVIVE_RAM_MB="7900")[0] == ["qwen3.5:4b", "gemma4:e2b"]
+    assert _run("budget", SURVIVE_RAM_MB="7900")[0] == ["5852"]
+
+
+@pytest.mark.parametrize("ram_mb", [512, 1900, 3071, 3072, 3792, 6143, 6144, 8053, 14335, 14336, 16218, 64000])
+def test_budget_matches_the_dashboard(ram_mb, common):
+    """ai/setup_ollama.sh (which sets ollama.service's MemoryMax) and
+    web/common.py (which warns in the model dropdown) must agree."""
+    assert int(_run("budget", ram_mb)[0][0]) == common.ollama_memory_budget_mb(ram_mb)
+
+
 def test_pinned_base_model_wins_and_alternate_swaps():
-    models, _ = _tier(7900, SURVIVE_AI_BASE_MODEL="gemma4:e4b")
-    assert models == ["gemma4:e4b", "qwen3.5:4b"]
+    models, _ = _tier(7900, SURVIVE_AI_BASE_MODEL="gemma4:e2b")
+    assert models == ["gemma4:e2b", "qwen3.5:4b"]
 
 
 def test_pinned_unrelated_model_keeps_tier_alternate():
     models, _ = _tier(7900, SURVIVE_AI_BASE_MODEL="phi4-mini:latest")
-    assert models == ["phi4-mini:latest", "gemma4:e4b"]
+    assert models == ["phi4-mini:latest", "gemma4:e2b"]
 
 
 @pytest.mark.parametrize("bad", ["x|y", "a b", "$(reboot)", "name;rm"])
 def test_invalid_pin_is_ignored(bad):
     models, stderr = _tier(7900, SURVIVE_AI_BASE_MODEL=bad)
-    assert models == ["qwen3.5:4b", "gemma4:e4b"]
+    assert models == ["qwen3.5:4b", "gemma4:e2b"]
     assert "Ignoring SURVIVE_AI_BASE_MODEL" in stderr
+
+
+def test_ollama_unit_has_no_fixed_cap():
+    """The template must not carry a fixed ceiling: a 3.5 GB one sized for the
+    4 GB Pi killed every model on 8 and 16 GB boards. generate_services.sh
+    fills in the real figure."""
+    unit = (REPO / "systemd" / "ollama.service").read_text()
+    assert "MemoryMax=infinity" in unit
+    assert "MemoryHigh" not in "".join(
+        ln for ln in unit.splitlines(keepends=True) if not ln.lstrip().startswith("#"))
+    gen = (REPO / "scripts" / "generate_services.sh").read_text()
+    assert "MemoryMax=infinity$|MemoryMax=$OLLAMA_MEMORY_MAX" in gen
 
 
 def test_tier_does_not_create_the_models_dir():

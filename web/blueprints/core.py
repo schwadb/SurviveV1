@@ -18,7 +18,7 @@ from flask import (
 
 from blueprints.notes import _search_notes
 from common import _safe_walk, check_all_services, get_storage_info
-from settings import CAPTIVE_REDIRECT, STORAGE_PATH
+from settings import BUILD_ID, CAPTIVE_REDIRECT, STORAGE_PATH
 from constants import CATEGORIES
 from extensions import limiter
 from search_index import (
@@ -197,8 +197,10 @@ def search():
 @bp.route("/health")
 @limiter.exempt
 def health():
-    """Lightweight liveness probe for systemd ExecStartPost and external checks."""
-    return jsonify({"status": "ok"}), 200
+    """Lightweight liveness probe for systemd ExecStartPost and external checks.
+    `build` is the git commit scripts/update.sh deployed, so an update can
+    prove the RUNNING dashboard is the new code and not a stale process."""
+    return jsonify({"status": "ok", "build": BUILD_ID}), 200
 
 
 # ── Captive portal ────────────────────────────────────────────────────────────

@@ -19,7 +19,7 @@ from flask import Flask, render_template, request
 from flask.wrappers import Request
 
 from blueprints import ALL_BLUEPRINTS
-from common import admin_configured, is_admin
+from common import admin_configured, is_admin, warm_storage_scan
 from settings import CAPTIVE_HOSTS, STORAGE_MOUNTED, TIMEOUT_AI_CHAT, WEB_DIR
 from constants import (
     PORT_CALIBRE,
@@ -94,11 +94,24 @@ def _configure_secret_key(flask_app) -> None:
         flask_app.secret_key = key_file.read_text().strip()
         key_file.chmod(0o600)  # enforce permissions on every startup
     else:
-        new_key = secrets.token_hex(32)
+        # gunicorn starts two workers at once. If each generated and wrote its
+        # own key, they would sign cookies with DIFFERENT keys until the next
+        # restart: logins, CSRF tokens and the drug-disclaimer flag would work
+        # or fail depending on which worker answered. So: write a complete key
+        # to a private temp file, then hard-link it into place — link() is
+        # atomic and fails if another worker got there first — and every
+        # worker reads back whichever key won.
         key_file.parent.mkdir(parents=True, exist_ok=True)
-        key_file.write_text(new_key)
-        key_file.chmod(0o600)
-        flask_app.secret_key = new_key
+        tmp = key_file.with_name(f".secret_key.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        tmp.write_text(secrets.token_hex(32))
+        tmp.chmod(0o600)
+        try:
+            os.link(tmp, key_file)
+        except FileExistsError:
+            pass
+        finally:
+            tmp.unlink(missing_ok=True)
+        flask_app.secret_key = key_file.read_text().strip()
 
 
 _configure_secret_key(app)
@@ -174,6 +187,9 @@ def server_error(_e):
 # Start the background search-index refresher at import time so it runs under
 # gunicorn (which imports this module) as well as the dev server.
 start_index_refresher()
+# Likewise begin the first storage scan now, in the background, so the Status
+# page usually has real numbers by the time someone opens it.
+warm_storage_scan()
 
 
 if __name__ == "__main__":

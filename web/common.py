@@ -25,7 +25,6 @@ from flask import jsonify, redirect, render_template, request, session, url_for
 
 from settings import (
     ADMIN_PASSWORD_FILE,
-    CACHE_TTL,
     OLLAMA_BASE,
     OLLAMA_IS_REMOTE,
     REPO_DIR,
@@ -37,30 +36,88 @@ from constants import PORT_OLLAMA, SERVICES
 
 # ── Caching ───────────────────────────────────────────────────────────────────
 class _TTLCache:
-    """Thread-safe write-once TTL cache for a single value."""
+    """Thread-safe TTL cache for a single value.
+
+    get()  — classic: blocks while compute() runs when the value is stale.
+    peek() — never blocks on compute(): returns the last known value (or a
+             default before the first one exists) and refreshes in a
+             background thread. Used for storage scans, which take minutes on
+             a full drive and must not hold a page load hostage.
+    """
 
     def __init__(self, ttl: float) -> None:
         self._ttl = ttl
         self._ts = 0.0
         self._data = None
-        self._lock = threading.Lock()
+        # Emptiness is tracked explicitly: time.monotonic() starts near zero at
+        # boot, so "now - 0.0 > ttl" used to call an EMPTY cache fresh for the
+        # first `ttl` seconds of uptime and hand out None.
+        self._has_data = False
+        self._refreshing = False
+        self._state = threading.Lock()      # guards the fields above
+        self._compute = threading.Lock()    # one compute() at a time
+
+    def _fresh(self) -> bool:
+        return self._has_data and time.monotonic() - self._ts <= self._ttl
+
+    def _store(self, data) -> None:
+        with self._state:
+            self._data = data
+            self._ts = time.monotonic()
+            self._has_data = True
 
     def get(self, compute):
         """Return cached value, calling compute() to refresh if TTL has expired."""
-        with self._lock:
-            if time.monotonic() - self._ts > self._ttl:
-                self._ts = time.monotonic()
-                self._data = compute()
+        with self._compute:
+            with self._state:
+                if self._fresh():
+                    return self._data
+            self._store(compute())
             return self._data
 
+    def peek(self, compute, default=None):
+        """Return immediately: the current value if fresh, otherwise the stale
+        value (or `default` when there is none yet) while one background
+        thread recomputes."""
+        with self._state:
+            data = self._data if self._has_data else default
+            start = not self._fresh() and not self._refreshing
+            if start:
+                self._refreshing = True
+        if start:
+            threading.Thread(target=self._refresh, args=(compute,), daemon=True).start()
+        return data
+
+    def _refresh(self, compute) -> None:
+        try:
+            with self._compute:
+                self._store(compute())
+        except Exception:  # pylint: disable=broad-exception-caught
+            # A failed refresh must not kill the thread silently AND must not
+            # leave _refreshing stuck; the stale value keeps being served.
+            logging.exception("background cache refresh failed")
+        finally:
+            with self._state:
+                self._refreshing = False
+
+    def ready(self) -> bool:
+        """Whether a value has ever been computed."""
+        with self._state:
+            return self._has_data
+
     def invalidate(self) -> None:
-        """Force the next get() to recompute."""
-        with self._lock:
-            self._ts = 0.0
+        """Force the next get()/peek() to recompute (the old value stays
+        available to peek() meanwhile)."""
+        with self._state:
+            self._ts = time.monotonic() - self._ttl - 1.0
 
 
-_content_stats_cache = _TTLCache(CACHE_TTL)
-_recent_cache = _TTLCache(CACHE_TTL)
+# One walk of the content directories feeds both the per-category stats and
+# the "recent files" list (see _scan_storage). 5 minutes: the Status page polls
+# every 15 s, and a 60 s TTL meant a Pi with a full drive spent its life
+# re-walking it for whoever had that tab open.
+SCAN_TTL = 300.0
+_scan_cache = _TTLCache(SCAN_TTL)
 
 
 # ── Admin authentication (anonymous-guest model) ──────────────────────────────
@@ -150,72 +207,92 @@ def _free_bytes() -> int:
         return 0
 
 
-def _compute_content_stats() -> dict:
-    """Walk each content subdirectory and return file counts + sizes."""
-    stats = {}
-    dirs = {
-        "zim": STORAGE_PATH / "zim",
-        "videos": STORAGE_PATH / "videos",
-        "books": STORAGE_PATH / "books",
-        "pdfs": STORAGE_PATH / "pdfs",
-        "maps": STORAGE_PATH / "maps",
-        "apps": STORAGE_PATH / "apps",
-        "drugs": STORAGE_PATH / "drugs",
-        "comms": STORAGE_PATH / "comms",
-        "notes": STORAGE_PATH / "notes",
-        "shared": STORAGE_PATH / "shared",
+# Top-level content directories shown on the Status page. kolibri/ and
+# ai_models/ are deliberately absent: Kolibri alone holds hundreds of thousands
+# of hash-named files that mean nothing to a person and made every scan crawl.
+CONTENT_DIRS = ("zim", "videos", "books", "pdfs", "maps", "apps", "drugs",
+                "comms", "notes", "shared")
+_RECENT_EXTS = {".zim", ".pdf", ".epub", ".mp4"}
+
+
+def _empty_scan() -> dict:
+    """What pages show until the first scan finishes: zero counts (cheap
+    existence checks only), no recent files."""
+    return {
+        "stats": {name: {"count": 0, "size_gb": 0,
+                         "exists": (STORAGE_PATH / name).exists()}
+                  for name in CONTENT_DIRS},
+        "recent": [],
     }
-    for name, path in dirs.items():
-        if path.exists():
-            count, size = 0, 0
+
+
+def _scan_storage() -> dict:
+    """Walk each content directory ONCE and return both views of it:
+    {"stats": {dir: {count, size_gb, exists}}, "recent": [20 newest files]}."""
+    stats, recent = {}, []
+    for name in CONTENT_DIRS:
+        path = STORAGE_PATH / name
+        if not path.exists():
+            stats[name] = {"count": 0, "size_gb": 0, "exists": False}
+            continue
+        count, size = 0, 0
+        try:
             for f in _safe_walk(path):
                 count += 1
                 try:
-                    size += f.stat().st_size
-                except OSError:
-                    pass
-            stats[name] = {
-                "count": count,
-                "size_gb": round(size / (1024**3), 2),
-                "exists": True,
-            }
-        else:
-            stats[name] = {"count": 0, "size_gb": 0, "exists": False}
-    return stats
-
-
-def get_content_stats() -> dict:
-    """Cached wrapper — recomputes at most once per CACHE_TTL seconds."""
-    return _content_stats_cache.get(_compute_content_stats)
-
-
-def _compute_recent_downloads() -> list:
-    """Walk storage and return the 20 most recently modified content files."""
-    recent = []
-    allowed_exts = {".zim", ".pdf", ".epub", ".mp4"}
-    try:
-        for f in _safe_walk(STORAGE_PATH):
-            if f.suffix.lower() in allowed_exts:
-                try:
                     st = f.stat()
-                    recent.append({
-                        "name": f.name,
-                        "path": str(f.relative_to(STORAGE_PATH)),
-                        "size_mb": round(st.st_size / (1024**2), 1),
-                        "modified": datetime.fromtimestamp(st.st_mtime).isoformat(),
-                    })
                 except OSError:
-                    pass
-        recent.sort(key=lambda x: x["modified"], reverse=True)
-        return recent[:20]
-    except OSError as e:
-        logging.warning("get_recent_downloads failed: %s", e)
-        return []
+                    continue
+                size += st.st_size
+                if f.suffix.lower() in _RECENT_EXTS:
+                    recent.append((st.st_mtime, st.st_size, f))
+                    if len(recent) > 400:           # bound memory on huge trees
+                        recent.sort(key=lambda r: r[0], reverse=True)
+                        del recent[20:]
+        except OSError as e:
+            logging.warning("storage scan failed in %s: %s", path, e)
+        stats[name] = {"count": count, "size_gb": round(size / (1024**3), 2),
+                       "exists": True}
+    recent.sort(key=lambda r: r[0], reverse=True)
+    return {
+        "stats": stats,
+        "recent": [{
+            "name": f.name,
+            "path": str(f.relative_to(STORAGE_PATH)),
+            "size_mb": round(size / (1024**2), 1),
+            "modified": datetime.fromtimestamp(mtime).isoformat(),
+        } for mtime, size, f in recent[:20]],
+    }
 
 
-def get_recent_downloads() -> list:
-    """Cached wrapper — recomputes at most once per CACHE_TTL seconds."""
-    return _recent_cache.get(_compute_recent_downloads)
+def _scan(wait: bool) -> dict:
+    if wait:
+        return _scan_cache.get(_scan_storage)
+    return _scan_cache.peek(_scan_storage, default=None) or _empty_scan()
+
+
+def get_content_stats(wait: bool = False) -> dict:
+    """Per-category file counts and sizes. Never blocks a request by default:
+    the scan runs in the background and the last result is returned meanwhile
+    (zeros until the first scan after a restart completes). wait=True blocks
+    until a current result exists."""
+    return _scan(wait)["stats"]
+
+
+def get_recent_downloads(wait: bool = False) -> list:
+    """The 20 most recently modified content files (same scan, same rules)."""
+    return _scan(wait)["recent"]
+
+
+def storage_scan_ready() -> bool:
+    """False until the first scan since startup has finished."""
+    return _scan_cache.ready()
+
+
+def warm_storage_scan() -> None:
+    """Start the first scan now (called at startup) so the Status page usually
+    has real numbers by the time someone opens it."""
+    _scan_cache.peek(_scan_storage)
 
 
 # ── Service probes ────────────────────────────────────────────────────────────
@@ -272,6 +349,42 @@ def _compute_connectivity() -> dict:
 
 
 _connectivity_cache = _TTLCache(30.0)  # re-probe at most every 30 s
+
+
+# ── Memory budget for the AI model ────────────────────────────────────────────
+def total_ram_mb() -> int:
+    """This machine's RAM in MB. SURVIVE_RAM_MB overrides detection (same
+    rule as ai/setup_ollama.sh) for containers that report the host's."""
+    override = os.environ.get("SURVIVE_RAM_MB", "")
+    if override.isdigit():
+        return int(override)
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def ollama_memory_budget_mb(ram_mb: int = None) -> int:
+    """Memory Ollama may use: total RAM minus what the OS, the dashboard,
+    Kiwix, Kolibri and Jellyfin need. scripts/generate_services.sh writes the
+    same figure into ollama.service as MemoryMax, so a model above it is
+    killed on load rather than answering.
+
+    KEEP IN SYNC with ollama_budget_mb() in ai/setup_ollama.sh — a test
+    compares the two."""
+    ram = total_ram_mb() if ram_mb is None else ram_mb
+    if ram < 3072:
+        reserve = 512
+    elif ram < 6144:
+        reserve = 1024
+    elif ram < 14336:
+        reserve = 2048
+    else:
+        reserve = 3072
+    return max(ram - reserve, 768)
 
 
 # ── Detached jobs (update, ZIM download, rescan) ──────────────────────────────

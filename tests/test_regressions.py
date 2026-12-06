@@ -1,0 +1,360 @@
+"""Regression tests for failures seen on a real Pi after the blueprint split
+and the model-tier change. Each test names the symptom it guards against."""
+
+import io
+import json
+import re
+import sqlite3
+import threading
+import time
+import urllib.error
+
+import pytest
+
+
+# ── "No tab is highlighted any more" ───────────────────────────────────────────
+# base.html compared request.endpoint to bare function names; once routes moved
+# into blueprints ("index" -> "core.index") nothing matched.
+
+def _active_tabs(client, path):
+    html = client.get(path).get_data(as_text=True)
+    return re.findall(r'<a href="([^"]+)" class="active"', html)
+
+
+@pytest.mark.parametrize("path,tab", [
+    ("/", "/"), ("/files", "/files"), ("/ai", "/ai"), ("/maps", "/maps"),
+    ("/notes", "/notes"), ("/notes/new", "/notes"), ("/comms", "/comms"),
+    ("/comms/morse", "/comms"), ("/comms/repeaters", "/comms"), ("/apps", "/apps"),
+    ("/drugs", "/drugs"), ("/content", "/content"), ("/status", "/status"),
+])
+def test_nav_highlights_current_tab(client, path, tab):
+    assert _active_tabs(client, path) == [tab]
+
+
+@pytest.mark.parametrize("path", ["/login", "/search?q=water", "/shared", "/category/medical"])
+def test_nav_highlights_nothing_on_pages_without_a_tab(client, path):
+    assert _active_tabs(client, path) == []
+
+
+def test_home_tab_is_not_active_everywhere(client):
+    # "/" is a prefix of every path; only an exact match may light it up.
+    assert "/" not in _active_tabs(client, "/files")
+
+
+# ── "Status tab does not load" ─────────────────────────────────────────────────
+# Opening the page walked the whole drive, twice, in the request — minutes on a
+# full USB disk — and repeated that every 60 s.
+
+def test_cache_never_serves_empty_as_fresh_just_after_boot(common, monkeypatch):
+    # time.monotonic() starts near zero at boot. The old "now - 0.0 > ttl" test
+    # called an EMPTY cache fresh for the first `ttl` seconds and returned None,
+    # which the Status page then crashed on.
+    monkeypatch.setattr(common.time, "monotonic", lambda: 5.0)
+    cache = common._TTLCache(60.0)
+    assert cache.get(lambda: {"real": True}) == {"real": True}
+
+
+def test_cache_peek_returns_immediately_then_catches_up(common):
+    cache = common._TTLCache(60.0)
+    release = threading.Event()
+
+    def slow():
+        release.wait(5)
+        return "computed"
+
+    started = time.monotonic()
+    assert cache.peek(slow, default="placeholder") == "placeholder"
+    assert time.monotonic() - started < 0.5           # did not wait for slow()
+    assert not cache.ready()
+    release.set()
+    for _ in range(100):
+        if cache.ready():
+            break
+        time.sleep(0.02)
+    assert cache.peek(slow, default="placeholder") == "computed"
+
+
+def test_cache_peek_serves_stale_value_while_refreshing(common):
+    cache = common._TTLCache(60.0)
+    assert cache.get(lambda: "old") == "old"
+    cache.invalidate()
+    gate = threading.Event()
+
+    def refresh():
+        gate.wait(5)
+        return "new"
+
+    assert cache.peek(refresh, default="placeholder") == "old"   # stale, instantly
+    gate.set()
+    for _ in range(100):
+        if cache.peek(refresh) == "new":
+            break
+        time.sleep(0.02)
+    assert cache.peek(refresh) == "new"
+
+
+def test_cache_survives_a_failing_refresh(common):
+    cache = common._TTLCache(60.0)
+    cache.get(lambda: "good")
+    cache.invalidate()
+
+    def boom():
+        raise OSError("drive unplugged")
+
+    assert cache.peek(boom) == "good"
+    for _ in range(100):
+        if not cache._refreshing:
+            break
+        time.sleep(0.02)
+    assert not cache._refreshing            # a later refresh can still start
+    assert cache.peek(lambda: "recovered") in ("good", "recovered")
+
+
+def test_storage_scan_is_one_pass_and_skips_kolibri(common, storage):
+    (storage / "pdfs").mkdir(exist_ok=True)
+    (storage / "pdfs" / "scan_probe.pdf").write_bytes(b"x" * 2048)
+    hashed = storage / "kolibri" / "content" / "storage" / "a" / "b"
+    hashed.mkdir(parents=True, exist_ok=True)
+    (hashed / "abcdef0123456789.mp4").write_bytes(b"x")
+    try:
+        scan = common._scan_storage()
+        assert set(scan["stats"]) == set(common.CONTENT_DIRS)
+        assert scan["stats"]["pdfs"]["count"] >= 1 and scan["stats"]["pdfs"]["exists"]
+        names = [f["name"] for f in scan["recent"]]
+        assert "scan_probe.pdf" in names
+        assert "abcdef0123456789.mp4" not in names      # Kolibri's hashed files are noise
+        assert "kolibri" not in scan["stats"]
+    finally:
+        (storage / "pdfs" / "scan_probe.pdf").unlink()
+        (hashed / "abcdef0123456789.mp4").unlink()
+
+
+def test_status_page_does_not_wait_for_the_scan(common, client, monkeypatch):
+    monkeypatch.setattr(common, "_scan_cache", common._TTLCache(300.0))
+    release = threading.Event()
+
+    def slow_scan():
+        release.wait(10)
+        return common._empty_scan()
+
+    monkeypatch.setattr(common, "_scan_storage", slow_scan)
+    started = time.monotonic()
+    try:
+        assert client.get("/status").status_code == 200
+        body = client.get("/api/status").get_json()
+        assert client.get("/api/recent").get_json() == []
+        assert client.get("/api/downloads").status_code == 200
+    finally:
+        release.set()
+    assert time.monotonic() - started < 5, "a page waited on the storage scan"
+    assert body["content_ready"] is False
+    assert set(body["content"]) == set(common.CONTENT_DIRS)
+
+
+# ── "Drugs tab shows a 500 server error" ───────────────────────────────────────
+# A truncated / corrupt index raises sqlite3.DatabaseError, which is NOT an
+# OperationalError, so the old handlers let it through as a 500.
+
+@pytest.fixture
+def damaged_drug_index(idx):
+    idx.DRUG_INDEX_DB.write_bytes(b"this is not a sqlite database " * 200)
+    idx._damage_logged.clear()
+    yield idx.DRUG_INDEX_DB
+    idx.DRUG_INDEX_DB.unlink(missing_ok=True)
+
+
+def _accept_disclaimer(client):
+    with client.session_transaction() as sess:
+        sess["drug_disclaimer"] = True
+
+
+def test_damaged_drug_index_is_not_a_500(client, idx, damaged_drug_index):
+    _accept_disclaimer(client)
+    assert idx.drug_index_state() == "damaged"
+    assert idx._query_drug_index("amoxicillin") is None
+    assert idx._drug_by_id(1) is None
+
+    page = client.get("/drugs")
+    assert page.status_code == 200
+    assert b"index is damaged" in page.data
+    assert b"build_drug_index.py" in page.data
+
+    assert client.get("/drugs?q=amoxicillin").status_code == 200
+    detail = client.get("/drugs/1")
+    assert detail.status_code == 302 and detail.headers["Location"].endswith("/drugs")
+    api = client.get("/api/drugs/interactions?a=1&b=warfarin")
+    assert api.status_code == 404 and api.is_json
+
+
+def test_missing_drug_index_still_says_not_downloaded(client, idx):
+    _accept_disclaimer(client)
+    idx.DRUG_INDEX_DB.unlink(missing_ok=True)
+    page = client.get("/drugs")
+    assert page.status_code == 200
+    assert b"not downloaded yet" in page.data and b"index is damaged" not in page.data
+
+
+def test_damaged_filename_index_is_discarded_not_fatal(client, idx):
+    idx.INDEX_DB.write_bytes(b"garbage" * 500)
+    try:
+        assert idx._query_search_index("doctor") is None     # -> caller falls back to the walk
+        assert not idx.INDEX_DB.exists()                     # removed so it rebuilds
+        idx.INDEX_DB.write_bytes(b"garbage" * 500)
+        assert idx._index_meta() == {"built_at": None, "count": 0}
+        assert client.get("/search?q=doctor").status_code == 200
+    finally:
+        idx.INDEX_DB.unlink(missing_ok=True)
+
+
+def test_damaged_document_index_is_not_fatal(client, idx):
+    idx.CONTENT_INDEX_DB.write_bytes(b"garbage" * 500)
+    idx._damage_logged.clear()
+    try:
+        assert idx._query_doc_index("water") is None
+        assert client.get("/search?q=water").status_code == 200
+    finally:
+        idx.CONTENT_INDEX_DB.unlink(missing_ok=True)
+
+
+def test_healthy_drug_index_reports_ok(idx):
+    conn = sqlite3.connect(str(idx.DRUG_INDEX_DB))
+    conn.execute("CREATE TABLE drugs (id INTEGER PRIMARY KEY, brand_name TEXT)")
+    conn.commit()
+    conn.close()
+    try:
+        assert idx.drug_index_state() == "ok"
+    finally:
+        idx.DRUG_INDEX_DB.unlink(missing_ok=True)
+
+
+# ── "There are four AI choices and only one works" ─────────────────────────────
+# Models too large for the Pi are killed while loading; the page listed them
+# like any other and the failure read "AI service error (HTTP 500)".
+
+GB = 1024 ** 3
+
+
+def test_models_too_large_for_this_pi_are_flagged(ai, monkeypatch):
+    monkeypatch.setattr(ai, "ollama_memory_budget_mb", lambda: 5852)      # an 8 GB Pi
+    notes = ai._model_fit_notes([
+        {"name": "qwen3.5:4b", "size": int(3.3 * GB)},
+        {"name": "gemma4:e2b", "size": int(4.6 * GB)},
+        {"name": "gemma4:e4b", "size": int(6.6 * GB)},
+        {"name": "llama3.2:1b", "size": int(1.3 * GB)},
+        {"name": "odd", "size": None},
+    ])
+    assert list(notes) == ["gemma4:e4b"]
+    assert "too large" in notes["gemma4:e4b"]
+
+
+def test_remote_ollama_is_not_judged_by_local_memory(ai, monkeypatch):
+    monkeypatch.setattr(ai, "OLLAMA_IS_REMOTE", True)
+    assert ai._model_fit_notes([{"name": "gemma4:12b", "size": 80 * GB}]) == {}
+
+
+class _FakeTags:
+    def __init__(self, payload):
+        self._payload = json.dumps(payload).encode()
+
+    def read(self):
+        return self._payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_ai_page_lists_fitting_models_first_and_marks_the_rest(ai, client, monkeypatch):
+    tags = {"models": [{"name": "gemma4:e4b", "size": int(6.6 * GB)},
+                       {"name": "survive:latest", "size": int(3.3 * GB)},
+                       {"name": "llama3.2:1b", "size": int(1.3 * GB)}]}
+    monkeypatch.setattr(ai, "_ollama_alive", lambda: True)
+    monkeypatch.setattr(ai, "ollama_memory_budget_mb", lambda: 5852)
+    monkeypatch.setattr(ai.urllib.request, "urlopen", lambda *a, **k: _FakeTags(tags))
+    html = client.get("/ai").get_data(as_text=True)
+    options = re.findall(r'<option value="([^"]+)">([^<]*)</option>', html)
+    assert [name for name, _ in options] == ["survive:latest", "llama3.2:1b", "gemma4:e4b"]
+    assert "too large" in dict(options)["gemma4:e4b"]
+    assert "too large" not in dict(options)["survive:latest"]
+
+
+@pytest.mark.parametrize("ollama_error", [
+    "llama-server process has terminated: signal: killed",
+    "model requires more system memory (7.3 GiB) than is available (3.1 GiB)",
+])
+def test_load_failure_is_explained_not_just_http_500(ai, client, monkeypatch, ollama_error):
+    def refuse(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 500, "Internal Server Error", {},
+                                     io.BytesIO(json.dumps({"error": ollama_error}).encode()))
+
+    monkeypatch.setattr(ai, "_retrieve_context", lambda query: [])
+    monkeypatch.setattr(ai.urllib.request, "urlopen", refuse)
+    resp = client.post("/api/ai/chat", json={"message": "hi", "model": "gemma4:e4b"})
+    assert resp.status_code == 502
+    message = resp.get_json()["error"]
+    assert "gemma4:e4b" in message and "memory" in message and "llama3.2:1b" in message
+    assert ollama_error[:40] in message
+
+
+def test_other_ollama_errors_keep_their_detail(ai):
+    msg = ai._ollama_error_message("x", 500, json.dumps({"error": "template: bad syntax"}))
+    assert msg == "AI service error (HTTP 500): template: bad syntax"
+    assert ai._ollama_error_message("x", 503, "") == "AI service error (HTTP 503)"
+
+
+def test_error_line_inside_the_stream_reaches_the_browser(ai, client, monkeypatch):
+    class Upstream:
+        def __iter__(self):
+            return iter([b'{"message":{"content":"Boil "}}\n',
+                         b'{"error":"llama-server process has terminated: signal: killed"}\n'])
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(ai, "_retrieve_context", lambda query: [])
+    monkeypatch.setattr(ai.urllib.request, "urlopen", lambda req, timeout=None: Upstream())
+    lines = [json.loads(ln) for ln in
+             client.post("/api/ai/chat", json={"message": "hi"}).get_data(as_text=True).splitlines()]
+    assert lines[1] == {"delta": "Boil "}
+    assert "could not be loaded" in lines[-1]["error"]
+    assert not any("done" in ln for ln in lines)
+
+
+# ── Sessions that worked on one request and not the next ───────────────────────
+
+def test_workers_starting_together_share_one_secret_key(server, tmp_path, monkeypatch):
+    """Two gunicorn workers booting at once must end up with the SAME key, or
+    cookies signed by one are rejected by the other until the next restart."""
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    monkeypatch.setattr(server, "WEB_DIR", tmp_path / "web")
+
+    class App:
+        secret_key = None
+
+    apps = [App() for _ in range(8)]
+    barrier = threading.Barrier(len(apps))
+
+    def boot(app):
+        barrier.wait()
+        server._configure_secret_key(app)
+
+    threads = [threading.Thread(target=boot, args=(a,)) for a in apps]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    keys = {a.secret_key for a in apps}
+    assert len(keys) == 1 and len(keys.pop()) == 64
+    key_file = tmp_path / "config" / ".secret_key"
+    assert key_file.stat().st_mode & 0o777 == 0o600
+    assert list((tmp_path / "config").glob("*.tmp")) == []
+
+
+# ── Is the running dashboard actually the new code? ────────────────────────────
+
+def test_health_reports_the_running_build(client, cfg):
+    body = client.get("/health").get_json()
+    assert body["status"] == "ok"
+    assert body["build"] == cfg.BUILD_ID

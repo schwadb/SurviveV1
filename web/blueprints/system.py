@@ -35,6 +35,7 @@ from common import (
     get_recent_downloads,
     get_storage_info,
     is_admin,
+    storage_scan_ready,
 )
 from settings import OLLAMA_IS_REMOTE, REPO_DIR, STORAGE_PATH
 from constants import CATEGORIES, DOWNLOAD_CATEGORIES, SERVICES
@@ -88,6 +89,9 @@ def api_status():
         "storage": get_storage_info(),
         "services": {name: {"running": v["running"], "port": v["port"]} for name, v in svc.items()},
         "content": get_content_stats(),
+        # False until the first storage scan since startup finishes; counts
+        # are zero until then rather than the page waiting minutes for them.
+        "content_ready": storage_scan_ready(),
         "timestamp": datetime.now().isoformat(),
     })
 
@@ -134,7 +138,7 @@ def _compute_download_status() -> dict:
     except OSError:
         pass
 
-    stats = get_content_stats()  # cached; no extra walk
+    stats = get_content_stats()  # last scan result; never blocks on a walk
     cats = []
     for cat in DOWNLOAD_CATEGORIES:
         size_gb = stats.get(cat["dir"], {}).get("size_gb", 0)
@@ -456,6 +460,7 @@ def status_page():
         "status.html",
         storage=get_storage_info(),
         content=get_content_stats(),
+        content_ready=storage_scan_ready(),
         services=check_all_services(),
         categories=CATEGORIES,
         recent=get_recent_downloads(),

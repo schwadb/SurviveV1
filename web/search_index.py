@@ -13,8 +13,11 @@ Four SQLite databases live as dotfiles in the storage root:
 * Kiwix full-text search is not a file at all: it is kiwix-serve's /search
   endpoint, wrapped here because both /search and the AI retrieval use it.
 
-Every query helper follows one contract: None if the index is absent, [] on
-empty/invalid queries, never raises.
+Every query helper follows one contract: None if the index is absent OR
+unreadable (truncated, corrupt, not a database — sqlite reports those as
+DatabaseError, not OperationalError), [] on empty/invalid queries, never raises.
+A damaged filename index is deleted so the refresher rebuilds it; the two
+indexes built offline are left for their build scripts to replace.
 """
 
 import logging
@@ -107,6 +110,18 @@ def _fetch_article_text(path: str, fallback: str = "", max_chars: int = 2000) ->
         return fallback
 
 
+# ── Damaged indexes ───────────────────────────────────────────────────────────
+_damage_logged: set = set()
+
+
+def _log_damaged(what: str, path: Path, exc: Exception) -> None:
+    """Warn once per file (not once per request) that an index is unreadable."""
+    if str(path) not in _damage_logged:
+        _damage_logged.add(str(path))
+        logging.warning("%s at %s is unreadable (%s) — treating it as absent",
+                        what, path, exc)
+
+
 # ── FTS query sanitising ──────────────────────────────────────────────────────
 def _fts_sanitize(query: str) -> str:
     """Turn raw user input into a safe FTS5 prefix query — strips quotes and
@@ -153,7 +168,11 @@ def _query_doc_index(query: str, limit: int = 5, relaxed: bool = False):
 def _run_doc_query(fts: str, limit: int):
     """Execute one FTS query against the content index; row tuples, None on
     missing table, [] on FTS errors."""
-    conn = sqlite3.connect(str(CONTENT_INDEX_DB), timeout=30)
+    try:
+        conn = sqlite3.connect(str(CONTENT_INDEX_DB), timeout=30)
+    except sqlite3.Error as exc:
+        _log_damaged("document index", CONTENT_INDEX_DB, exc)
+        return None
     try:
         rows = conn.execute(
             "SELECT title, path, page, snippet(chunks, 0, '', '', '…', 12) "
@@ -165,6 +184,9 @@ def _run_doc_query(fts: str, limit: int):
             return None  # half-built index → treat as absent
         logging.debug("doc index query failed: %s", exc)
         return []
+    except sqlite3.Error as exc:
+        _log_damaged("document index", CONTENT_INDEX_DB, exc)
+        return None
     finally:
         conn.close()
     return rows
@@ -183,6 +205,9 @@ def _drug_connect():
     return conn
 
 
+# Each return is one state of the documented contract (absent / damaged /
+# bad query / no table / rows); merging them would hide which one happened.
+# pylint: disable=too-many-return-statements
 def _query_drug_index(query: str, mode: str = "drug", limit: int = 30):
     """Search the drug index. mode='drug' searches names/ingredients,
     mode='symptom' searches purpose/indications. Returns a list of summary
@@ -193,7 +218,11 @@ def _query_drug_index(query: str, mode: str = "drug", limit: int = 30):
     if not fts:
         return []
     table = "drug_uses" if mode == "symptom" else "drug_names"
-    conn = _drug_connect()
+    try:
+        conn = _drug_connect()
+    except sqlite3.Error as exc:
+        _log_damaged("drug index", DRUG_INDEX_DB, exc)
+        return None
     try:
         rows = conn.execute(
             f"SELECT d.id, d.brand_name, d.generic_name, d.purpose, d.otc_or_rx "
@@ -205,6 +234,9 @@ def _query_drug_index(query: str, mode: str = "drug", limit: int = 30):
             return None
         logging.debug("drug index query failed: %s", exc)
         return []
+    except sqlite3.Error as exc:
+        _log_damaged("drug index", DRUG_INDEX_DB, exc)
+        return None
     finally:
         conn.close()
     return [dict(r) for r in rows]
@@ -214,14 +246,37 @@ def _drug_by_id(drug_id: int):
     """Full label record for one drug id, or None."""
     if not DRUG_INDEX_DB.exists():
         return None
-    conn = _drug_connect()
+    try:
+        conn = _drug_connect()
+    except sqlite3.Error as exc:
+        _log_damaged("drug index", DRUG_INDEX_DB, exc)
+        return None
     try:
         row = conn.execute("SELECT * FROM drugs WHERE id = ?", (drug_id,)).fetchone()
     except sqlite3.OperationalError:
         return None
+    except sqlite3.Error as exc:
+        _log_damaged("drug index", DRUG_INDEX_DB, exc)
+        return None
     finally:
         conn.close()
     return dict(row) if row else None
+
+
+def drug_index_state() -> str:
+    """'ok', 'missing' or 'damaged' — lets the Drugs page say WHICH, since the
+    remedy differs (download it vs rebuild it)."""
+    if not DRUG_INDEX_DB.exists():
+        return "missing"
+    try:
+        conn = _drug_connect()
+        try:
+            conn.execute("SELECT 1 FROM drugs LIMIT 1").fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return "damaged"
+    return "ok"
 
 
 # ── Filename index (SQLite FTS5) ──────────────────────────────────────────────
@@ -276,6 +331,18 @@ def _rebuild_search_index() -> int:
             conn.close()
 
 
+def _discard_filename_index(exc: Exception) -> None:
+    """The filename index is a cache this module builds itself, so a damaged
+    one is simply removed; the caller falls back to the live walk and triggers
+    a rebuild."""
+    logging.warning("filename index at %s is unreadable (%s) — rebuilding", INDEX_DB, exc)
+    try:
+        INDEX_DB.unlink()
+    except OSError:
+        pass
+
+
+# pylint: disable=too-many-return-statements  # same contract as above
 def _query_search_index(query: str, limit: int = 50):
     """Return file results from the FTS index, or None if the index is not yet
     built (so the caller can fall back to the live walk). Never raises."""
@@ -284,7 +351,11 @@ def _query_search_index(query: str, limit: int = 50):
     fts = _fts_sanitize(query)
     if not fts:
         return []
-    conn = _index_connect()
+    try:
+        conn = _index_connect()
+    except sqlite3.Error as exc:
+        _discard_filename_index(exc)
+        return None
     try:
         rows = conn.execute(
             "SELECT name, path, ext, size_mb FROM files WHERE files MATCH ? LIMIT ?",
@@ -295,6 +366,10 @@ def _query_search_index(query: str, limit: int = 50):
             return None  # index half-built / missing table → fall back
         logging.debug("search index query failed: %s", exc)
         return []
+    except sqlite3.Error as exc:
+        conn.close()
+        _discard_filename_index(exc)
+        return None
     finally:
         conn.close()
     return [
@@ -309,13 +384,14 @@ def _index_meta() -> dict:
     the index does not exist yet."""
     if not INDEX_DB.exists():
         return {"built_at": None, "count": 0}
-    conn = _index_connect()
     try:
-        rows = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-    except sqlite3.OperationalError:
+        conn = _index_connect()
+        try:
+            rows = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        finally:
+            conn.close()
+    except sqlite3.Error:
         return {"built_at": None, "count": 0}
-    finally:
-        conn.close()
     return {"built_at": rows.get("built_at"), "count": int(rows.get("count") or 0)}
 
 

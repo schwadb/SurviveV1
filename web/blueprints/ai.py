@@ -19,8 +19,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 from flask import Blueprint, Response, jsonify, render_template, request, stream_with_context
 
-from common import _ollama_alive
-from settings import AI_THINK, OLLAMA_BASE, TIMEOUT_AI_CHAT, TIMEOUT_OLLAMA_LIST
+from common import _ollama_alive, ollama_memory_budget_mb
+from settings import (
+    AI_THINK, OLLAMA_BASE, OLLAMA_IS_REMOTE, TIMEOUT_AI_CHAT, TIMEOUT_OLLAMA_LIST,
+)
 from constants import CATEGORIES, PORT_KIWIX
 from extensions import csrf, limiter
 from search_index import (
@@ -146,21 +148,68 @@ def _sources_for(articles: list, req_host: str) -> list:
     ]
 
 
+# ── Models and memory ─────────────────────────────────────────────────────────
+# A loaded model needs its whole download in RAM plus working memory (measured
+# with Ollama 0.40: +0.15 to +1.8 GB over the download, none of it reclaimable).
+# 500 MB is therefore a floor: anything flagged here certainly does not fit.
+_MODEL_OVERHEAD_MB = 500
+
+
+def _model_fit_notes(tags: list) -> dict:
+    """{model name: warning suffix} for installed models too large for this
+    machine's Ollama memory budget. Empty when Ollama runs on another host
+    (its memory is not ours to judge)."""
+    if OLLAMA_IS_REMOTE:
+        return {}
+    budget = ollama_memory_budget_mb()
+    notes = {}
+    for tag in tags:
+        try:
+            need = int(tag.get("size") or 0) // (1024 * 1024) + _MODEL_OVERHEAD_MB
+        except (TypeError, ValueError):
+            continue
+        if need > budget:
+            notes[tag["name"]] = " — too large for this Pi's memory"
+    return notes
+
+
+def _ollama_error_message(model: str, code: int, detail: str) -> str:
+    """Turn an Ollama failure into something a person can act on. The raw
+    body is JSON like {"error": "llama-server process has terminated: signal:
+    killed"} — which is what running out of memory looks like."""
+    try:
+        reason = str(json.loads(detail).get("error", "")).strip()
+    except (ValueError, AttributeError):
+        reason = detail.strip()
+    low = reason.lower()
+    if any(sign in low for sign in ("signal: killed", "system memory", "out of memory",
+                                    "process has terminated", "failed to load model",
+                                    "unable to load model")):
+        return (f"'{model}' could not be loaded — the usual cause is that it needs "
+                "more memory than this Pi can give it. Pick a smaller model in the "
+                "dropdown (llama3.2:1b always fits), or see the Status page for "
+                f"memory. Ollama said: {reason[:140]}")
+    return f"AI service error (HTTP {code})" + (f": {reason[:140]}" if reason else "")
+
+
 # ── Routes ────────────────────────────────────────────────────────────────────
 @bp.route("/ai")
 def ai_page():
     ai_running = _ollama_alive()
-    models = []
+    models, model_notes = [], {}
     if ai_running:
         try:
             with urllib.request.urlopen(
                 f"{OLLAMA_BASE}/api/tags", timeout=TIMEOUT_OLLAMA_LIST
             ) as r:
-                data = json.loads(r.read())
-                models = [m["name"] for m in data.get("models", [])]
-        except (OSError, json.JSONDecodeError) as e:
+                tags = json.loads(r.read()).get("models", [])
+            model_notes = _model_fit_notes(tags)
+            # Models that fit first, so the default selection is one that works.
+            models = sorted((m["name"] for m in tags), key=lambda n: n in model_notes)
+        except (OSError, json.JSONDecodeError, KeyError, TypeError) as e:
             logging.debug("Could not fetch Ollama model list: %s", e)
-    return render_template("ai.html", ai_running=ai_running, models=models, categories=CATEGORIES)
+    return render_template("ai.html", ai_running=ai_running, models=models,
+                           model_notes=model_notes, categories=CATEGORIES)
 
 
 @bp.route("/api/ai/chat", methods=["POST"])
@@ -245,7 +294,7 @@ def ai_chat():
         # real cause is usually a model that is not installed.
         detail = ""
         try:
-            detail = exc.read().decode("utf-8", errors="replace")[:200]
+            detail = exc.read().decode("utf-8", errors="replace")[:400]
         except OSError:
             pass
         logging.warning("Ollama rejected the request (%s): %s", exc.code, detail)
@@ -254,7 +303,7 @@ def ai_chat():
                 f"Model '{model}' is not installed. Available models are listed "
                 "in the dropdown; install more with: bash ai/setup_ollama.sh setup"
             )}), 404
-        return jsonify({"error": f"AI service error (HTTP {exc.code})"}), 502
+        return jsonify({"error": _ollama_error_message(model, exc.code, detail)}), 502
     except (OSError, json.JSONDecodeError):
         logging.exception("AI chat proxy error (connect)")
         return jsonify({"error": "AI service unavailable — is Ollama running? "
@@ -269,6 +318,13 @@ def ai_chat():
                 if not raw_line.strip():
                     continue
                 chunk = json.loads(raw_line)
+                if chunk.get("error"):
+                    # Ollama reports a failure after the stream began (e.g. the
+                    # model runner died) as an error line, not an HTTP status.
+                    logging.warning("Ollama stream error: %s", chunk["error"])
+                    yield json.dumps({"error": _ollama_error_message(
+                        model, 500, json.dumps({"error": chunk["error"]}))}) + "\n"
+                    return
                 piece = chunk.get("message", {}).get("content", "")
                 if piece:
                     yield json.dumps({"delta": piece}) + "\n"

@@ -8,7 +8,7 @@ per session and gates both the pages and the API.
 
 from flask import Blueprint, jsonify, redirect, render_template, request, session
 
-from search_index import _drug_by_id, _query_drug_index
+from search_index import _drug_by_id, _query_drug_index, drug_index_state
 
 bp = Blueprint("drugs", __name__)
 
@@ -36,9 +36,13 @@ def drugs_page():
     query = request.args.get("q", "").strip()[:100]
     mode = "symptom" if request.args.get("mode") == "symptom" else "drug"
     results = _query_drug_index(query, mode=mode) if query else []
+    # Checked on every visit (one cheap query) so the page says so up front
+    # instead of offering a search box over an index that cannot answer.
+    state = drug_index_state()
     return render_template(
         "drugs.html", query=query, mode=mode, results=results,
-        index_missing=(results is None),
+        index_missing=(results is None or state != "ok"),
+        index_damaged=(state == "damaged"),
         results_list=(results or []),
     )
 
@@ -49,6 +53,8 @@ def drug_detail(drug_id):
         return render_template("drug_disclaimer.html", next=f"/drugs/{drug_id}")
     drug = _drug_by_id(drug_id)
     if drug is None:
+        if drug_index_state() != "ok":
+            return redirect("/drugs")      # that page explains what is wrong
         return render_template("error.html", code=404, message="Drug not found"), 404
     return render_template("drug_detail.html", drug=drug)
 

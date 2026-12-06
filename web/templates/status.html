@@ -236,8 +236,14 @@
     </div>
 
     <!-- Content inventory -->
-    <div class="card">
+    <div class="card" id="contentInventory" data-ready="{{ 'true' if content_ready else 'false' }}">
       <div class="card-title">Content Inventory</div>
+      {% if not content_ready %}
+      <div style="font-size:12px;color:var(--text-dim);margin-bottom:8px;">
+        Counting files on the drive… this page fills in by itself when the scan
+        finishes (a few seconds to a few minutes on a full drive).
+      </div>
+      {% endif %}
       {% set content_icons = {'zim': '📚', 'videos': '🎬', 'books': '📖', 'pdfs': '📄', 'maps': '🗺️'} %}
       {% for cat, stats in content.items() %}
       <div class="content-row">
@@ -326,6 +332,14 @@
 <script>
 // Live status refresh — updates service badges in place, no page reload.
 function applyStatus(data) {
+  // The page renders before the first drive scan after a restart has finished;
+  // once the server says the numbers exist, reload once to show them.
+  const inv = document.getElementById('contentInventory');
+  if (inv && inv.dataset.ready === 'false' && data.content_ready) {
+    inv.dataset.ready = 'true';
+    location.reload();
+    return;
+  }
   Object.entries(data.services || {}).forEach(([name, svc]) => {
     const badge = document.querySelector(`[data-service="${name}"]`);
     if (!badge) return;

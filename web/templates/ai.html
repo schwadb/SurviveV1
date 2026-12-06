@@ -202,7 +202,7 @@
         <select class="model-select" id="modelSelect" style="width:100%; margin-bottom:8px;">
           {% if models %}
             {% for m in models %}
-            <option value="{{ m }}">{{ m }}</option>
+            <option value="{{ m }}">{{ m }}{{ model_notes.get(m, '') }}</option>
             {% endfor %}
           {% else %}
             <option value="survive">survive (default)</option>

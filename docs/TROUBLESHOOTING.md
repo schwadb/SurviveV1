@@ -1,5 +1,26 @@
 # SurviveV1 Troubleshooting Guide
 
+## Start Here
+
+```bash
+bash scripts/doctor.sh
+```
+
+A read-only report: memory, disks, which code the dashboard is really running,
+every tab's HTTP status, each service and its port, the indexes on the drive,
+and which AI models fit this Pi. It ends with a numbered list of problems and
+the command that fixes each. Most are repaired by `bash scripts/update.sh`.
+
+Symptoms it explains directly:
+
+| Symptom | Usual cause |
+|---------|-------------|
+| An AI model "could not be loaded", or only one model in the dropdown answers | The model needs more memory than the Pi has. Models marked "too large" in the dropdown can never run on this board; `bash scripts/update.sh` rebuilds the assistant on one that fits. |
+| Status tab slow or never loads | Fixed in current code (the page no longer waits for a scan of the drive). Run `bash scripts/update.sh`. |
+| Drugs tab shows a server error | The drug index file is damaged. Current code says so on the page; rebuild with `python3 scripts/build_drug_index.py`. |
+| Wikipedia / Education / Videos tabs do not open | Those are separate services on ports 8081 / 8082 / 8096. The doctor shows which is down and why (often a service file pointing at a program in the wrong folder — `sudo bash scripts/generate_services.sh` rewrites them). |
+| Changes do not appear after `git pull` | The dashboard runs from a copy in `/opt/survive`. `bash scripts/update.sh` deploys and restarts it, and the doctor confirms the running build. |
+
 ## Log Locations
 
 | Service | Log file |
