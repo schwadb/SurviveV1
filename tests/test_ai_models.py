@@ -190,3 +190,79 @@ def test_disk_name_from_partition(source, disk):
     # Stand in for findmnt so the name logic can be tested without that mount.
     result = _lib(f'findmnt() {{ echo "{source}"; }}; storage_disk_name /anything')
     assert result.stdout.strip() == disk
+
+
+# ── A drive that goes silent vs. one with bad sectors ─────────────────────────
+
+# Kernel lines from a real Pi: an NVMe SSD in a USB dock lost contact with the
+# dock's bridge chip. The bridge kept answering; every read failed.
+OFFLINE_LOG = """\
+Dec 06 15:22:01 survive kernel: sd 0:0:0:0: [sda] tag#3 Sense Key : 0x4 [current]
+Dec 06 15:22:01 survive kernel: I/O error, dev sda, sector 0 op 0x0:(READ) flags 0x80700 phys_seg 2 prio class 2
+Dec 06 15:22:01 survive kernel: sd 0:0:0:0: [sda] Unit Not Ready
+Dec 06 15:22:01 survive kernel: sd 0:0:0:0: [sda] Read Capacity(16) failed: Result: hostbyte=0x07 driverbyte=DRIVER_OK
+Dec 06 15:22:02 survive kernel: sda: detected capacity change from 2000409264 to 0
+"""
+
+# A drive that answers but cannot return particular sectors.
+BAD_SECTOR_LOG = """\
+Dec 06 13:54:35 survive kernel: sd 0:0:0:0: [sda] tag#7 Sense Key : Medium Error [current]
+Dec 06 13:54:35 survive kernel: I/O error, dev sda, sector 163856016 op 0x0:(READ) flags 0x0 phys_seg 1 prio class 2
+Dec 06 13:54:36 survive kernel: I/O error, dev sda, sector 163856016 op 0x0:(READ) flags 0x0 phys_seg 1 prio class 2
+Dec 06 13:55:00 survive kernel: sda: detected capacity change from 0 to 2000409264
+"""
+
+
+def _offline(log, disk="sda"):
+    result = subprocess.run(
+        ["bash", "-c", f'source "{REPO}/scripts/lib_storage.sh"; '
+                       f'kernel_log_shows_disk_offline {disk} && echo offline || echo answering'],
+        input=log, capture_output=True, text=True, check=False)
+    return result.stdout.strip()
+
+
+@pytest.mark.parametrize("line", [
+    "kernel: sd 0:0:0:0: [sda] Unit Not Ready",
+    "kernel: sd 0:0:0:0: [sda] tag#3 timing out command, waited 180s",
+    "kernel: sd 0:0:0:0: [sda] Read Capacity(10) failed: Result: hostbyte=0x07",
+    "kernel: sda: detected capacity change from 2000409264 to 0",
+    "[ 1172.455595] sda: detected capacity change from 2000409264 to 0",
+])
+def test_a_silent_drive_is_recognised(line):
+    assert _offline(line + "\n") == "offline"
+    assert _offline(OFFLINE_LOG) == "offline"
+
+
+def test_bad_sectors_are_not_mistaken_for_a_silent_drive():
+    assert _offline(BAD_SECTOR_LOG) == "answering"
+    # Another disk going silent says nothing about this one.
+    assert _offline(OFFLINE_LOG, disk="sdb") == "answering"
+    # A size change that is not "to 0" (the drive coming BACK) is not silence.
+    assert _offline("kernel: sda: detected capacity change from 0 to 2000409264\n") == "answering"
+    assert _offline("kernel: sda: detected capacity change from 5 to 0123\n") == "answering"
+
+
+def test_usb_speed_of_the_storage_disk(tmp_path):
+    """480 = USB 2. Found by walking up sysfs from the block device to the USB
+    device that carries a `speed` file."""
+    usb = tmp_path / "devices" / "platform" / "usb4" / "4-1"
+    scsi = usb / "4-1:1.0" / "host0" / "target0:0:0" / "0:0:0:0"
+    scsi.mkdir(parents=True)
+    (usb / "speed").write_text("480\n")
+    (tmp_path / "block" / "sda").mkdir(parents=True)
+    (tmp_path / "block" / "sda" / "device").symlink_to(scsi)
+    # An SD card: no `speed` anywhere above it.
+    mmc = tmp_path / "devices" / "platform" / "mmc0" / "mmc0:0001"
+    mmc.mkdir(parents=True)
+    (tmp_path / "block" / "mmcblk0").mkdir()
+    (tmp_path / "block" / "mmcblk0" / "device").symlink_to(mmc)
+
+    def speed(disk):
+        return subprocess.run(
+            ["bash", "-c", f'source "{REPO}/scripts/lib_storage.sh"; disk_usb_speed {disk}'],
+            env=dict(os.environ, SURVIVE_SYSFS=str(tmp_path)),
+            capture_output=True, text=True, check=True).stdout.strip()
+
+    assert speed("sda") == "480"
+    assert speed("mmcblk0") == ""
+    assert speed("nosuchdisk") == ""
