@@ -222,6 +222,8 @@ The dashboard runs from a **copy** at `/opt/survive/web`, under systemd units ge
 
 ### Systemd (`systemd/*.service`)
 
+Units that a distro package owns are **never replaced**: put a drop-in in `systemd/<unit>.service.d/*.conf` and `generate_services.sh` installs it beside the package's unit (only when that unit exists). Jellyfin is the case in point — its package unit loads `/etc/default/jellyfin` (web dir, data dir, ffmpeg); a full replacement that ran a bare `/usr/bin/jellyfin` made it exit at once when the package moved its web files, and pointed it away from the existing library. `generate_services.sh` removes that old replacement (it carries the marker `SurviveV1 override`) and re-enables the unit.
+
 Production deployment runs gunicorn under `User=pi` at `/opt/survive`. Path `/opt/survive/web` with venv at `/opt/survive/venv`. `ExecStartPost` polls `/health` to confirm readiness before systemd marks the unit active. Use `scripts/generate_services.sh` to rewrite the service files after changing `SURVIVE_STORAGE_PATH`.
 
 ### Templates (`web/templates/`)

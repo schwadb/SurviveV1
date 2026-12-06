@@ -245,6 +245,13 @@ check_service() {   # label, unit, port
         jctl -u "$unit" -b --no-pager -n 4 | sed 's/^/        /'
     fi
 }
+# An older SurviveV1 replaced Jellyfin's whole service file with one that
+# starts it without the package's settings; it then exits at once because it
+# cannot find its own web interface.
+if grep -qs 'SurviveV1 override' /etc/systemd/system/jellyfin.service; then
+    bad "Videos (Jellyfin) is started by an outdated SurviveV1 service file that ignores Jellyfin's own settings" \
+        "bash scripts/update.sh --no-pull"
+fi
 check_service "Wikipedia (Kiwix)"      kiwix               8081
 check_service "Education (Kolibri)"    kolibri             8082
 check_service "E-books (Calibre-Web)"  calibre-web         8083
