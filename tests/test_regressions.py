@@ -352,6 +352,50 @@ def test_workers_starting_together_share_one_secret_key(server, tmp_path, monkey
     assert list((tmp_path / "config").glob("*.tmp")) == []
 
 
+@pytest.mark.parametrize("content", [b"", b"\n", b"\x00" * 64, b"short"])
+def test_a_key_file_that_holds_no_key_is_replaced(server, tmp_path, monkeypatch, content):
+    """Seen on a real Pi: /drugs answered 500 while every other tab worked.
+    An empty .secret_key gives Flask no key, so any page that renders a form
+    (csrf_token() writes the session) fails. An unusable file must be replaced,
+    not trusted because it exists."""
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    monkeypatch.setattr(server, "WEB_DIR", tmp_path / "web")
+    key_file = tmp_path / "config" / ".secret_key"
+    key_file.parent.mkdir()
+    key_file.write_bytes(content)
+
+    class App:
+        secret_key = None
+
+    app = App()
+    server._configure_secret_key(app)
+    assert len(app.secret_key) == 64
+    assert key_file.read_text() == app.secret_key
+    assert key_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_good_key_file_is_kept(server, tmp_path, monkeypatch):
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    monkeypatch.setattr(server, "WEB_DIR", tmp_path / "web")
+    key_file = tmp_path / "config" / ".secret_key"
+    key_file.parent.mkdir()
+    key_file.write_text("k" * 40 + "\n")
+
+    class App:
+        secret_key = None
+
+    app = App()
+    server._configure_secret_key(app)
+    assert app.secret_key == "k" * 40
+    assert key_file.read_text() == "k" * 40 + "\n"
+
+
+def test_form_pages_render_for_a_first_time_visitor(client):
+    """The pages that call csrf_token() for an anonymous visitor."""
+    for path in ("/drugs", "/shared"):
+        assert client.get(path).status_code == 200, path
+
+
 # ── Is the running dashboard actually the new code? ────────────────────────────
 
 def test_health_reports_the_running_build(client, cfg):

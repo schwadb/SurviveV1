@@ -9,6 +9,7 @@ blueprints from web/blueprints/ (see that package's docstring for the map of
 routes). Run directly for the dev server, or via gunicorn as ``server:app``.
 """
 
+import fcntl
 import logging
 import mimetypes
 import os
@@ -85,33 +86,57 @@ csrf.init_app(app)
 limiter.init_app(app)
 
 
+_MIN_SECRET_KEY_LEN = 16
+
+
+def _read_secret_key(key_file) -> str:
+    """The key stored in key_file, or "" when the file is absent or unusable.
+
+    A key file can exist and still hold no key: empty, or full of NUL bytes
+    after a power cut. Flask treats an empty key as "no key", so every page
+    with a form in it (Drugs, Shared files, note editing) then answers 500
+    while the rest of the dashboard looks healthy. Such a file is not a key.
+    """
+    try:
+        key = key_file.read_text(errors="replace").strip(" \t\r\n\x00")
+    except FileNotFoundError:
+        return ""
+    return key if len(key) >= _MIN_SECRET_KEY_LEN else ""
+
+
 def _configure_secret_key(flask_app) -> None:
     """Set flask_app.secret_key from env, persisted file, or freshly generated value."""
-    key_file = WEB_DIR.parent / "config" / ".secret_key"
     if os.environ.get("SECRET_KEY"):
         flask_app.secret_key = os.environ["SECRET_KEY"]
-    elif key_file.exists():
-        flask_app.secret_key = key_file.read_text().strip()
-        key_file.chmod(0o600)  # enforce permissions on every startup
-    else:
+        return
+    key_file = WEB_DIR.parent / "config" / ".secret_key"
+    key = _read_secret_key(key_file)
+    if not key:
         # gunicorn starts two workers at once. If each generated and wrote its
         # own key, they would sign cookies with DIFFERENT keys until the next
         # restart: logins, CSRF tokens and the drug-disclaimer flag would work
-        # or fail depending on which worker answered. So: write a complete key
-        # to a private temp file, then hard-link it into place — link() is
-        # atomic and fails if another worker got there first — and every
-        # worker reads back whichever key won.
+        # or fail depending on which worker answered. So take a lock, look
+        # again (the other worker may just have written one), and only then
+        # write a complete key to a temp file and rename it into place. The
+        # rename also replaces an unusable file left by an earlier run.
         key_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = key_file.with_name(f".secret_key.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-        tmp.write_text(secrets.token_hex(32))
-        tmp.chmod(0o600)
-        try:
-            os.link(tmp, key_file)
-        except FileExistsError:
-            pass
-        finally:
-            tmp.unlink(missing_ok=True)
-        flask_app.secret_key = key_file.read_text().strip()
+        with open(key_file.with_name(".secret_key.lock"), "w", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            key = _read_secret_key(key_file)
+            if not key:
+                if key_file.exists():
+                    logging.warning("%s held no usable key; generating a new one "
+                                    "(everyone is signed out once)", key_file)
+                tmp = key_file.with_name(f".secret_key.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+                try:
+                    tmp.write_text(secrets.token_hex(32))
+                    tmp.chmod(0o600)
+                    os.replace(tmp, key_file)
+                finally:
+                    tmp.unlink(missing_ok=True)
+                key = _read_secret_key(key_file)
+    key_file.chmod(0o600)  # enforce permissions on every startup
+    flask_app.secret_key = key
 
 
 _configure_secret_key(app)

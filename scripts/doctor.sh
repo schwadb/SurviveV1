@@ -181,6 +181,22 @@ if [[ "${errs:-0}" =~ ^[0-9]+$ ]] && (( errs > 0 )); then
     jctl -u survive-dashboard -b --no-pager -n 400 | grep -A14 'Traceback' | tail -16 | sed 's/^/        /'
 fi
 
+# The session key. A file that exists but holds no key (empty, or NUL bytes
+# after a power cut) breaks only the pages with a form in them — Drugs, Shared
+# files, note editing — so it looks like one broken tab, not a broken install.
+KEY_FILE="${SURVIVE_OPT_DIR:-/opt/survive}/config/.secret_key"
+if [[ -f "$KEY_FILE" ]]; then
+    if [[ -r "$KEY_FILE" ]]; then
+        key_len=$(tr -d '\000 \t\r\n' < "$KEY_FILE" | wc -c)
+    else
+        key_len=$(stat -c %s "$KEY_FILE" 2>/dev/null || echo 0)
+    fi
+    if (( key_len < 16 )); then
+        bad "The dashboard's session key file holds no key ($KEY_FILE) — pages with forms (Drugs, Shared files, note editing) answer HTTP 500" \
+            "sudo rm $KEY_FILE && sudo systemctl restart survive-dashboard"
+    fi
+fi
+
 # ── Indexes ───────────────────────────────────────────────────────────────────
 section "Indexes on the storage drive"
 check_db() {   # name, file, table, rebuild command
