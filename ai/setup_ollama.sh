@@ -28,10 +28,12 @@ source "$REPO_DIR/scripts/lib_storage.sh"
 # a read-only drive costs a full download per model and ends with a message
 # about disk space.
 require_writable_models_dir() {
-    if mkdir -p "$MODELS_DIR" 2>/dev/null && [[ -w "$MODELS_DIR" ]]; then
+    # A real write, not `test -w`: an ext4 filesystem in emergency read-only
+    # state still reports itself writable to access(2).
+    if mkdir -p "$MODELS_DIR" 2>/dev/null && dir_accepts_writes "$MODELS_DIR"; then
         return 0
     fi
-    if storage_is_readonly "$STORAGE_PATH"; then
+    if storage_is_readonly "$STORAGE_PATH" || [[ -d "$MODELS_DIR" && -w "$MODELS_DIR" ]]; then
         storage_readonly_help "$STORAGE_PATH" | while IFS= read -r line; do warn "$line"; done
     else
         warn "Cannot write to $MODELS_DIR (owner: $(stat -c '%U' "$MODELS_DIR" 2>/dev/null || echo '?'), you: $(id -un))."

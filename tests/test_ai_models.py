@@ -142,6 +142,8 @@ def _lib(snippet):
     # ext4's "remount read-only on error" POLICY is not the read-only STATE:
     ("rw,noatime,errors=remount-ro", False),
     ("ro,noatime,errors=remount-ro", True),
+    # Seen on a real Pi after disk read errors — begins with rw:
+    ("rw,noatime,emergency_ro", True),
     ("", False),
 ])
 def test_mount_options_read_only_flag(opts, readonly):
@@ -170,3 +172,21 @@ def test_setup_refuses_to_download_onto_an_unwritable_drive(tmp_path):
     assert result.returncode == 1
     assert "Cannot write to" in result.stdout + result.stderr
     assert "Pulling" not in result.stdout
+
+
+def test_write_probe_is_a_real_write(tmp_path):
+    ok = _lib(f'dir_accepts_writes "{tmp_path}" && echo yes || echo no')
+    assert ok.stdout.strip() == "yes"
+    assert list(tmp_path.iterdir()) == []            # the probe file is removed
+    missing = _lib(f'dir_accepts_writes "{tmp_path}/nope" && echo yes || echo no')
+    assert missing.stdout.strip() == "no"
+
+
+@pytest.mark.parametrize("source,disk", [
+    ("/dev/sda", "sda"), ("/dev/sda1", "sda"), ("/dev/sdb12", "sdb"),
+    ("/dev/nvme0n1p2", "nvme0n1"), ("/dev/nvme0n1", "nvme0n1"), ("/dev/mmcblk0p2", "mmcblk0"),
+])
+def test_disk_name_from_partition(source, disk):
+    # Stand in for findmnt so the name logic can be tested without that mount.
+    result = _lib(f'findmnt() {{ echo "{source}"; }}; storage_disk_name /anything')
+    assert result.stdout.strip() == disk

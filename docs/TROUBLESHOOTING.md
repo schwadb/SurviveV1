@@ -144,18 +144,70 @@ sudo dmesg | grep -iE 'ext4|i/o error|remount|usb.*(reset|disconnect)|voltage' |
 vcgencmd get_throttled
 ```
 
-- `findmnt`: OPTIONS beginning `ro` confirms it. Note SOURCE (e.g. `/dev/sda1`)
-  and FSTYPE (e.g. `ext4`) — you need both below.
+- `findmnt`: OPTIONS containing `ro` **or `emergency_ro`** confirms it. Newer
+  kernels show the error state as `rw,noatime,emergency_ro` — it still begins
+  with `rw`, and `test -w` still says "writable", but every write is refused.
+  Note SOURCE (e.g. `/dev/sda1`, or `/dev/sda` if the whole disk was
+  formatted) and FSTYPE (e.g. `ext4`) — you need both below.
 - `dmesg` shows why:
-  - `EXT4-fs error ... Remounting filesystem read-only` and nothing else: the
-    filesystem is inconsistent, typically after power was cut. Go to step 2.
-  - `I/O error`, or `usb ... reset` / `disconnect`: the drive dropped out.
-    Fix the cause first — reseat or replace the cable, use a USB 3 (blue) port,
-    give the drive its own power — **then** step 2. If it keeps happening the
-    drive itself is failing: copy off anything irreplaceable.
+  - `EXT4-fs error ... Remounting filesystem read-only` and **no** `I/O error`
+    lines: the filesystem is inconsistent, typically after power was cut.
+    Go to step 2.
+  - `I/O error, dev sda, sector N` — **stop and read "The drive reports I/O
+    errors" below before repairing anything.**
+  - `usb ... reset` / `disconnect`: the drive dropped off the bus. Fix the
+    cause first — reseat or replace the cable, use a USB 3 (blue) port, give
+    the drive its own power — then step 2.
 - `vcgencmd get_throttled`: anything other than `0x0` means the Pi has been
   short of power, the classic reason a USB drive drops out. Use the official
-  27 W (5 V / 5 A) supply.
+  27 W (5 V / 5 A) supply. `0x0` rules power out.
+
+### The drive reports I/O errors
+
+`I/O error, dev sda, sector N op 0x0:(READ)` means the drive itself could not
+return that sector. Look at the sector numbers:
+
+- **The same few sectors, over and over:** those spots on the drive are
+  unreadable. Either the drive is wearing out, or a power cut interrupted a
+  write there. Files that cross those sectors are damaged; everything else
+  still reads.
+- **Different sectors every time, with USB resets:** more likely the cable,
+  enclosure or power than the drive.
+
+Do these in order. Nothing here writes to the failing drive.
+
+```bash
+# 1. Save what cannot be downloaded again (your own notes, files, map pins).
+du -sh /mnt/survive/notes /mnt/survive/shared /mnt/survive/.map_pins.db /mnt/survive/comms/repeaters 2>/dev/null
+df -h ~                                    # is there room on the SD card?
+mkdir -p ~/survive_backup
+cp -a /mnt/survive/notes /mnt/survive/shared /mnt/survive/.map_pins.db /mnt/survive/comms/repeaters ~/survive_backup/ 2>&1 | tail -5
+
+# 2. Ask the drive about its own health.
+lsblk -o NAME,SIZE,MODEL,TRAN,ROTA /dev/sda
+sudo apt install -y smartmontools
+sudo smartctl -a /dev/sda                  # "Unknown USB bridge"? add:  -d sat
+
+# 3. See WHICH files sit on the bad sectors (read-only; can take minutes).
+#    block = sector / 8 on a 4 KiB ext4 filesystem covering the whole disk.
+sudo debugfs -R "icheck 183058336 20482002" /dev/sda      # your block numbers
+sudo debugfs -R "ncheck 12345 67890" /dev/sda             # the inode numbers icheck printed
+```
+
+Reading `smartctl`: `Reallocated_Sector_Ct`, `Current_Pending_Sector` or
+`Offline_Uncorrectable` above zero (hard drives), `Media and Data Integrity
+Errors` above zero or `Percentage Used` near 100 (SSDs), or an overall result
+other than PASSED, all mean **replace the drive**.
+
+What to do next depends on that:
+
+- **Drive is failing → replace it.** Everything except your backup can be
+  downloaded again (`bash download/download_all.sh`), or copied across without
+  re-downloading 800 GB using `ddrescue` from the old drive to the new one,
+  which skips the unreadable sectors.
+- **Drive looks healthy (a few sectors lost to a power cut):** step 2 below
+  will rewrite them, and the damaged files (from the `ncheck` list) need
+  re-downloading. If errors return, treat the drive as failing.
 
 **2. Repair (ext4):** stop everything using the drive, unmount, check, remount.
 Replace `/dev/sda1` with the SOURCE from step 1.
@@ -164,6 +216,8 @@ Replace `/dev/sda1` with the SOURCE from step 1.
 sudo systemctl stop survive-dashboard kiwix kolibri jellyfin calibre-web ollama martin-tiles survive-meshtastic survive-meshcore
 sudo umount /mnt/survive
 sudo fsck -f /dev/sda1          # answer y to the fixes it proposes
+                                # ("Error reading block ... Ignore error? / Force rewrite?" -> y
+                                #  rewrites an unreadable sector so the drive can replace it)
 sudo mount /mnt/survive
 touch /mnt/survive/.write_test && rm /mnt/survive/.write_test && echo "writable again"
 bash scripts/update.sh --no-pull

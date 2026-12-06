@@ -110,13 +110,28 @@ if mountpoint -q "$STORAGE_PATH" 2>/dev/null || [[ -d "$STORAGE_PATH/zim" ]]; th
     (( st_free_mb < 5120 )) && bad "The storage drive has only ${st_free_mb} MB free" \
         "bash ai/setup_ollama.sh check   # then 'ollama rm <model>' for ones marked TOO LARGE"
     mountpoint -q "$STORAGE_PATH" 2>/dev/null || note "$STORAGE_PATH is a plain folder, not a mounted drive"
+    # Read/write errors reported by the disk itself. Repeats on the SAME few
+    # sectors mean unreadable areas on the drive (it is failing, or lost data
+    # in a power cut); errors scattered everywhere with USB resets mean the
+    # cable, enclosure or power. Either way: back up first, repair second.
+    disk=$(storage_disk_name "$STORAGE_PATH")
+    if [[ -n "$disk" ]]; then
+        io_lines=$(jctl -k -b --no-pager | grep "I/O error, dev $disk" || true)
+        if [[ -n "$io_lines" ]]; then
+            io_count=$(printf '%s\n' "$io_lines" | wc -l)
+            io_sectors=$(printf '%s\n' "$io_lines" | grep -o 'sector [0-9]*' | sort -u | wc -l)
+            bad "The drive (/dev/$disk) reported $io_count read/write error(s) since boot, on $io_sectors different sector(s) — it has unreadable areas or is failing" \
+                "copy notes/, shared/ and .map_pins.db off the drive NOW, then see \"Storage drive is read-only\" in docs/TROUBLESHOOTING.md"
+            printf '%s\n' "$io_lines" | grep -o 'sector [0-9]*' | sort | uniq -c | sort -rn | head -5 | sed 's/^/        errors per /'
+        fi
+    fi
     if storage_is_readonly "$STORAGE_PATH"; then
         # The single most disruptive state there is: everything still reads,
         # so pages load, while every write fails and write-dependent services
         # (Kolibri, Jellyfin) cannot start.
         bad "The storage drive is mounted READ-ONLY ($(storage_mount_source "$STORAGE_PATH")) — nothing can be saved: AI model downloads, notes, map pins and indexes fail, and Kolibri and Jellyfin cannot start" \
             "see \"Storage drive is read-only\" in docs/TROUBLESHOOTING.md — find the cause before repairing"
-        why=$(jctl -k -b --no-pager | grep -iE 'remounting filesystem read-only|EXT4-fs (error|warning)|I/O error|exFAT-fs.*error|FAT-fs.*error|ntfs.*(dirty|error)|usb.*(reset|disconnect)|under-?voltage' | tail -6)
+        why=$(jctl -k -b --no-pager | grep -iE 'remounting filesystem read-only|emergency_ro|EXT4-fs (error|warning)|I/O error|medium error|unrecovered read|exFAT-fs.*error|FAT-fs.*error|ntfs.*(dirty|error)|usb.*(reset|disconnect)|under-?voltage' | tail -6)
         if [[ -n "$why" ]]; then
             echo "    kernel log (why it happened):"
             printf '%s\n' "$why" | sed 's/^/        /'

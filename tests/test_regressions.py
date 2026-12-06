@@ -365,18 +365,58 @@ def test_health_reports_the_running_build(client, cfg):
 # so the dashboard looked healthy while every save failed and nothing said why.
 
 def test_read_only_drive_shows_a_banner_and_is_reported(common, client, monkeypatch):
+    common._readonly_cache.invalidate()
     assert b"storage drive is read-only" not in client.get("/").data
     assert client.get("/api/status").get_json()["storage"]["read_only"] is False
 
-    monkeypatch.setattr(common.os, "access", lambda path, mode: False)
-    for path in ("/", "/status", "/notes", "/ai", "/drugs"):
-        page = client.get(path)
-        assert page.status_code == 200, path
-        assert b"storage drive is read-only" in page.data, path
-        assert b"scripts/doctor.sh" in page.data
-    assert client.get("/api/status").get_json()["storage"]["read_only"] is True
+    monkeypatch.setattr(common, "_mount_is_readonly", lambda mountinfo, path: True)
+    common._readonly_cache.invalidate()
+    try:
+        for path in ("/", "/status", "/notes", "/ai", "/drugs"):
+            page = client.get(path)
+            assert page.status_code == 200, path
+            assert b"storage drive is read-only" in page.data, path
+            assert b"scripts/doctor.sh" in page.data
+        assert client.get("/api/status").get_json()["storage"]["read_only"] is True
+    finally:
+        common._readonly_cache.invalidate()
+
+
+# Lines as /proc/self/mountinfo prints them. The third is the state seen on a
+# real Pi after disk read errors: findmnt showed "rw,noatime,emergency_ro".
+_MOUNTINFO = """\
+25 1 179:2 / / rw,noatime shared:1 - ext4 /dev/mmcblk0p2 rw
+36 25 8:0 / /mnt/survive {opts} shared:5 - ext4 /dev/sda {superopts}
+40 25 8:16 / /mnt/survive\\040two rw,noatime shared:6 - ext4 /dev/sdb rw
+"""
+
+
+@pytest.mark.parametrize("opts,superopts,expected", [
+    ("rw,noatime", "rw", False),
+    ("ro,noatime", "ro", True),
+    ("rw,noatime", "rw,emergency_ro", True),            # ext4 error state: still says rw
+    ("rw,noatime", "rw,errors=remount-ro", False),      # the policy, not the state
+])
+def test_read_only_state_is_read_from_mount_options(common, opts, superopts, expected):
+    info = _MOUNTINFO.format(opts=opts, superopts=superopts)
+    assert common._mount_is_readonly(info, "/mnt/survive") is expected
+    assert common._mount_is_readonly(info, "/mnt/survive/notes/x.md") is expected
+    assert common._mount_is_readonly(info, "/home/pi") is False          # root fs is rw
+    assert common._mount_is_readonly(info, "/mnt/survive two/a") is False  # its own, healthy, mount
+    assert common._mount_is_readonly(info, "/mnt/survive-other") is False  # prefix, not a child
+
+
+def test_emergency_read_only_is_detected_even_though_access_says_writable(common, monkeypatch):
+    """The trap: in ext4's emergency state access(2) still returns success, so
+    a check built on os.access (or `test -w`) reports a healthy drive."""
+    info = _MOUNTINFO.format(opts="rw,noatime", superopts="rw,emergency_ro")
+    monkeypatch.setattr(common.os, "access", lambda path, mode: True)
+    monkeypatch.setattr(common.Path, "read_text", lambda self, **kw: info)
+    monkeypatch.setattr(common.Path, "resolve", lambda self: common.Path("/mnt/survive"))
+    monkeypatch.setattr(common.Path, "is_dir", lambda self: True)
+    assert common._compute_storage_readonly() is True
 
 
 def test_missing_storage_is_not_called_read_only(common, monkeypatch, tmp_path):
     monkeypatch.setattr(common, "STORAGE_PATH", tmp_path / "not-there")
-    assert common.storage_is_readonly() is False
+    assert common._compute_storage_readonly() is False
