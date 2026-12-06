@@ -11,9 +11,18 @@
 
   {% if index_missing %}
   <div class="card" style="margin-top:20px;">
+    {% if index_damaged %}
+    <div class="card-title">Drug reference index is damaged</div>
+    <p style="font-size:13px;color:var(--text-dim);">
+      The index file on the drive cannot be read (an interrupted build or a
+      disk problem). Rebuild it on the Pi with:
+      <code style="background:var(--surface2);padding:2px 6px;border-radius:4px;">python3 scripts/build_drug_index.py</code>
+      &mdash; or, if the downloaded labels are gone too, run:
+    {% else %}
     <div class="card-title">Drug reference not downloaded yet</div>
     <p style="font-size:13px;color:var(--text-dim);">
       On the Pi, run:
+    {% endif %}
       <code style="background:var(--surface2);padding:2px 6px;border-radius:4px;">bash download/drug_reference.sh --storage /mnt/survive</code>
       (~1.8 GB download + index build).
     </p>

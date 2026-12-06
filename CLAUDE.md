@@ -66,6 +66,8 @@ The `/install-pi` skill (`.claude/skills/install-pi/SKILL.md`) contains the full
 bash download/download_all.sh          # download all content (takes days)
 bash ai/setup_ollama.sh                # install Ollama, pull RAM-appropriate models
 bash ai/setup_ollama.sh tier           # which base model this machine gets (and its alternate)
+bash ai/setup_ollama.sh check          # which INSTALLED models fit this machine's memory
+bash ai/setup_ollama.sh budget         # MB Ollama may use here (= MemoryMax in ollama.service)
 bash ai/setup_ollama.sh pull-alt       # fetch the other family's model for this RAM tier
 bash ai/setup_ollama.sh bench          # tok/s of every installed model on THIS hardware
 bash ai/query.sh "How do I purify water?"   # CLI query
@@ -76,6 +78,8 @@ bash ai/query.sh --interactive              # open chat session
 ### Services
 
 ```bash
+bash scripts/update.sh           # UPDATE AN INSTALLED PI: pull, deploy to /opt/survive, regenerate units, restart, verify
+bash scripts/doctor.sh           # read-only health report: what is wrong + the command that fixes it
 bash scripts/start_services.sh   # start all services, health-checks dashboard
 bash scripts/stop_services.sh    # stop all
 bash scripts/status.sh           # show running/stopped state
@@ -100,7 +104,7 @@ Flask app split into an app factory plus feature blueprints. URL paths are uncha
 | `server.py` | Builds `app`: config, per-route body limits, CSRF + limiter `init_app`, `_inject_globals()`, security headers, error pages, blueprint registration, starts the index refresher. gunicorn target is still `server:app`. |
 | `settings.py` | Everything read from the environment at startup: `STORAGE_PATH`, `REPO_DIR`, timeouts, `OLLAMA_BASE`, `ADMIN_PASSWORD_FILE`, captive-portal hosts. (Named `settings`, not `config`, so it never collides with the repo's `config/` directory on `sys.path`.) |
 | `extensions.py` | The `csrf` and `limiter` instances, created app-less so blueprints can decorate with them. |
-| `common.py` | `_TTLCache`, `_safe_walk`, admin auth (`is_admin`, `_admin_required`), `_require_json`, storage/content stats, service probes (`check_all_services`), connectivity, and the detached-job helpers (`_launch_detached`, `_read_job_state`). |
+| `common.py` | `_TTLCache` (`get` blocks, `peek` never does), `_safe_walk`, admin auth (`is_admin`, `_admin_required`), `_require_json`, the storage scan (`get_content_stats`, `get_recent_downloads`), service probes (`check_all_services`), connectivity, `ollama_memory_budget_mb`, and the detached-job helpers (`_launch_detached`, `_read_job_state`). |
 | `search_index.py` | Read side of the SQLite indexes (`.search_index.db`, `.content_index.db`, `.drug_index.db`), the FTS filename-index builder + refresher thread, and the Kiwix full-text search wrapper. |
 | `constants.py` | Ports, `SERVICES`, `CATEGORIES`, `DOWNLOAD_CATEGORIES` — **never hardcode ports**. |
 | `textutils.py` | Pure helpers: Markdown subset, pins/GPX/GeoJSON, Kiwix catalog XML, repeater CSV. |
@@ -119,11 +123,15 @@ Key patterns:
 
 - **Path traversal guard:** both `/serve/<path>` and `/files?path=` use `Path.resolve().relative_to(storage_root)`. Symlinks that escape storage are caught because `resolve()` follows them before the check.
 - **`_safe_walk(root)`:** `os.walk(followlinks=False)` + hidden-dir pruning. Use this instead of `Path.rglob()` everywhere to prevent symlink loops on user-supplied storage.
-- **TTL caches:** `get_content_stats()` and `get_recent_downloads()` wrap expensive storage walks with a 60-second cache (`_content_stats_cache`, `_recent_cache`). Update `_CACHE_TTL` if tuning.
+- **Storage scan (never in a request):** `get_content_stats()` and `get_recent_downloads()` are two views of ONE walk over `common.CONTENT_DIRS` (`_scan_storage`, 5-minute TTL). They go through `_TTLCache.peek()`, which returns the last result immediately and refreshes in a background thread; before the first scan after a restart they return zeros / `[]` and `/api/status` reports `content_ready: false` (the Status page reloads itself once it flips). Do not reintroduce a blocking walk in a route: on a full drive it takes minutes, and the Status page polls every 15 s. `kolibri/` and `ai_models/` are deliberately not scanned. `server.py` calls `warm_storage_scan()` at import. `_TTLCache` tracks emptiness explicitly — `time.monotonic()` starts near zero at boot, so comparing against a `0.0` timestamp used to call an empty cache fresh.
+- **Index readers never raise:** everything in `search_index.py` returns `None` for an absent *or unreadable* index (sqlite reports truncated/corrupt files as `DatabaseError`, which is not `OperationalError` — catching only the latter turned a damaged `.drug_index.db` into a 500 on the Drugs tab). A damaged filename index is deleted and rebuilt; `drug_index_state()` lets the Drugs page say "damaged" vs "not downloaded".
+- **Nav highlight is path-based:** `base.html`'s `tab()` macro compares `request.path`, never `request.endpoint` (endpoint names changed when routes moved into blueprints and every tab silently lost its highlight).
+- **Secret key creation is atomic:** `_configure_secret_key` writes a temp file and `os.link`s it into place so two gunicorn workers booting together end up with the same key.
+- **`/health` carries `build`:** `scripts/update.sh` writes the deployed commit to `web/.build`; the doctor compares it to the repo so a stale process serving old code is detected instead of assumed away.
 - **Concurrent service checks:** `check_all_services()` uses `ThreadPoolExecutor` to probe all six backend ports in parallel. Page load cost = one `TIMEOUT_SERVICE_CHECK` period (~1 s), not N × 1 s.
 - **Rate limiting:** Flask-Limiter at 120/min default, 30/min on `/search`, 5/min on `/api/ai/chat`.
 - **CSRF:** Flask-WTF `CSRFProtect` on HTML form POSTs; `/api/ai/chat` is `@csrf.exempt` but enforces `Content-Type: application/json` (browsers cannot send that cross-origin without a CORS preflight).
-- **AI RAG + streaming:** `ai_chat()` first calls `_retrieve_context()` (Kiwix full-text search → article excerpts) and injects them into the system prompt via `_build_rag_prompt()`. The Ollama completion is streamed to the client as newline-delimited JSON (`{"sources":...}`, then `{"delta":...}`, then `{"done":...}`). Pre-stream errors keep real HTTP status codes; mid-stream failures become an `{"error":...}` line. Requires gunicorn `--threads` (a stream holds a worker) and nginx `proxy_buffering off` on `/api/ai/chat`. The payload always carries `"think": settings.AI_THINK` (default `false`): Ollama turns thinking ON for Gemma 4 / Qwen 3.5 when the field is omitted, and since only `message.content` is forwarded, hidden reasoning would just be minutes of blank screen on a Pi. `false` is accepted by models that cannot think. The CLI paths (`ai/query.sh`, `setup_ollama.sh test`) pass `--think=false` when the installed `ollama` knows the flag.
+- **AI RAG + streaming:** `ai_chat()` first calls `_retrieve_context()` (Kiwix full-text search → article excerpts) and injects them into the system prompt via `_build_rag_prompt()`. The Ollama completion is streamed to the client as newline-delimited JSON (`{"sources":...}`, then `{"delta":...}`, then `{"done":...}`). Pre-stream errors keep real HTTP status codes; mid-stream failures become an `{"error":...}` line. Requires gunicorn `--threads` (a stream holds a worker) and nginx `proxy_buffering off` on `/api/ai/chat`. The payload always carries `"think": settings.AI_THINK` (default `false`): Ollama turns thinking ON for Gemma 4 / Qwen 3.5 when the field is omitted, and since only `message.content` is forwarded, hidden reasoning would just be minutes of blank screen on a Pi. `false` is accepted by models that cannot think (verified on real Ollama 0.40 for Llama 3.2, Qwen 3.5 and Gemma 4). `ai/query.sh` passes `--think=false` when the installed `ollama` knows the flag; `setup_ollama.sh` talks to the HTTP API instead of `ollama run`, which blocks reading stdin whenever it is not a terminal. `/ai` marks installed models too large for this machine (`_model_fit_notes`) and lists them last; a load failure is translated by `_ollama_error_message` ("could not be loaded — needs more memory") rather than shown as a bare HTTP 500, including when Ollama reports it as an `{"error"}` line mid-stream.
 - **Search index:** `/search` queries a SQLite **FTS5** filename index (`$STORAGE/.search_index.db`) built by a background thread (`search_index._index_refresher`, 6 h cadence, on-demand rebuild via `_trigger_index_build`). Falls back to `_search_walk()` until the index exists. Download scripts `rm` the DB on completion to force a rebuild. A second `/search` section shows in-article Kiwix hits via `_kiwix_search()`.
 - **Download progress:** `/api/downloads` (`_compute_download_status`) reads `.download_progress` (written by `download_all.sh`'s `run_category`), content sizes, and the `.logs` tail. Category ids in `constants.DOWNLOAD_CATEGORIES` **must** match the `run_category` names.
 - **One-click update:** `POST /api/update/start` launches `scripts/update_content.sh` detached (`start_new_session`); state is reconstructed from disk (`.logs/update_content.{log,pid}` + an `UPDATE_FINISHED exit=N` marker the bash wrapper appends) because gunicorn workers don't share memory. `GET /api/update/status` polls it; button UI lives in `status.html`. The refresh is gap-fill only — `download_zim` skips any title already owned (any build, any path) and enforces a 10 GB free-space margin; ZIM build upgrades stay manual (`kiwix_content.sh --update`). The same log/marker convention is reused by `_launch_detached()`/`_read_job_state()` for ZIM downloads (`ZIMDL_FINISHED`) and library rescans (`RESCAN_FINISHED`).
@@ -144,6 +152,8 @@ Environment variables the server reads at startup (all have defaults):
 | `SURVIVE_OLLAMA_LIST_TIMEOUT` | `2` | Ollama model-list fetch timeout (s) |
 | `SURVIVE_AI_CHAT_TIMEOUT` | `300` | AI chat idle timeout between stream chunks (s); must cover a cold model load |
 | `SURVIVE_AI_THINK` | `false` | Let the model reason before answering. Only worth `true` with a fast remote `SURVIVE_OLLAMA_HOST` |
+| `SURVIVE_RAM_MB` | detected | Override detected RAM (containers); drives the model-fit warnings, and in `survive.conf` the tier choice and Ollama's `MemoryMax` |
+| `SURVIVE_ADMIN_PASSWORD_FILE` | `<web>/../config/.admin_password` | `generate_services.sh` points it at the clone's `config/`, where `scripts/set_admin_password.py` writes |
 | `SURVIVE_REPO_DIR` | `web/..` | Where the scripts live (set by `generate_services.sh` for the `/opt/survive` copy) |
 | `SURVIVE_AUTO_UPDATE_TIME` | `02:30` | Shown on the Status page; the timer itself is generated from `survive.conf` |
 | `MAP_REGION` | `""` | Shown in the maps page's setup hint |
@@ -185,18 +195,28 @@ All content under `$SURVIVE_STORAGE_PATH` (`/mnt/survive` by default):
 
 Defines the `survive` Ollama model: a large survival-domain system prompt on top of a base model. The `FROM gemma4:e2b` line in the file is only a default — `ai/setup_ollama.sh` rewrites it at build time to the base chosen for the machine. `num_ctx 4096` keeps the KV cache small enough for every tier.
 
-Base model by RAM (Hailo-8L is vision-only — all inference is CPU). Sizes are Ollama registry downloads, i.e. Q4 weights **plus** the ~0.7–1 GB vision encoder each tag bundles:
+**Memory decides everything.** Ollama 0.40 loads a model's weights *and* its bundled vision encoder into ordinary (non-reclaimable) process memory: a model either fits in RAM or its runner is killed while loading. The numbers below are measured resident sizes at `num_ctx 4096` on real Ollama — they are larger than the download, and 2–3× the guesses this file used to contain (gemma4:e2b is 5.1 GB resident, not "~1.5 GB"; it never fit a 4 GB Pi).
 
-| RAM | Base (`models_for_ram`) | Download | Alternate | Download |
-|-----|------|----------|-----------|----------|
-| < 6 GB (4 GB Pi) | `gemma4:e2b` | 4.6 GB | `qwen3.5:2b` | 2.7 GB |
-| 6–14 GB (8 GB Pi) | `qwen3.5:4b` | 3.3 GB | `gemma4:e4b` | 6.6 GB |
-| ≥ 14 GB (16 GB Pi) | `qwen3.5:9b` | 6.6 GB | `gemma4:12b` | 8.0 GB |
-| always | `llama3.2:1b` | 1.3 GB | fast fallback | |
+| RAM | Ollama's budget | Base (`models_for_ram`) | Needs | Alternate | Needs |
+|-----|-----------------|------|-------|-----------|-------|
+| < 3 GB | ~1.4 GB | `gemma3:1b` | 1.2 GB | `llama3.2:1b` | 1.9 GB |
+| 3–6 GB (4 GB Pi) | ~2.8–3.0 GB | `qwen3.5:2b-q4_K_M` | 2.5 GB | `gemma3:1b` | 1.2 GB |
+| 6–14 GB (8 GB Pi) | ~5.9 GB | `qwen3.5:4b` | 4.1 GB | `gemma4:e2b` | 5.1 GB |
+| ≥ 14 GB (16 GB Pi) | ~12.8 GB | `qwen3.5:9b` | 6.7 GB | `gemma4:12b` | 9.8 GB |
+| always | | `llama3.2:1b` | 1.9 GB | fast fallback | |
 
-Why: on independent benchmarks (Artificial Analysis, non-reasoning mode) Qwen 3.5 4B/9B beat the same-tier Gemma 4 on knowledge questions (GPQA 71 vs 55 at the 8 GB tier, 79 vs 66 at 16 GB) at an equal or smaller download; Gemma follows instructions somewhat better (IFBench). At the 2B size the only published Pi 5 head-to-head had Gemma 4 E2B roughly twice as fast as Qwen 3.5 2B (~5 vs ~2 tok/s) and more accurate, so the 4 GB tier stays on Gemma. **No Pi 5 speed measurements exist for the 4B/9B pairs** — don't quote tok/s for them; `bash ai/setup_ollama.sh bench` measures the installed models on the actual board.
+Other measured sizes (for pins): `qwen3.5:0.8b` 2.2 GB, `llama3.2:3b` 2.8 GB, `qwen3.5:2b` (Q8) 3.5 GB, `gemma4:e4b` 7.3 GB.
 
-`select_base_model()` returns `SURVIVE_AI_BASE_MODEL` from `survive.conf` when set (validated, since it is spliced into the `FROM` line), else the tier's base; `pull_models` pulls exactly that model plus the fallback. `pull-alt` fetches the tier's alternate so the two can be compared; to switch, pin it with `SURVIVE_AI_BASE_MODEL` and re-run `bash ai/setup_ollama.sh setup`. The read-only `tier [ram_mb]` subcommand prints `<base> <alternate>` and is what `tests/test_ai_models.py` exercises. The tier labels shown by `install/wizard.sh` are plain strings — keep them in sync with `models_for_ram`.
+- **Budget** = RAM − reserve for the OS, dashboard, Kiwix, Kolibri and Jellyfin (512 MB / 1 GB / 2 GB / 3 GB by tier). One rule, two implementations kept in sync by `tests/test_ai_models.py`: `ollama_budget_mb()` in `ai/setup_ollama.sh` and `ollama_memory_budget_mb()` in `web/common.py`.
+- **`systemd/ollama.service`** ships `MemoryMax=infinity`; `generate_services.sh` replaces it with the budget. It used to be a fixed `MemoryHigh=3G` / `MemoryMax=3500M` "for the 4 GB Pi", which killed every tier model on 8 and 16 GB boards (reproduced: under 3500 MB only `llama3.2:1b` loads). Never add a fixed cap back, and never `MemoryHigh` — a model over a soft limit is throttled into uselessness instead of failing clearly.
+- **Adding or changing a tier model:** measure it first (`ollama run`, then `RssAnon` of the `llama-server` process), add it to `model_need_mb()`, and keep `NEEDS` in the test in step — `test_tier_models_fit_the_memory_ceiling` fails if any tier's base, alternate or the fallback exceeds that tier's budget minus 256 MB.
+- **Quality rationale:** on Artificial Analysis (non-reasoning) Qwen 3.5 4B/9B beat the Gemma 4 model that fits the same tier on knowledge questions. **No Pi 5 speed measurements exist for most of these** — don't quote tok/s; `bash ai/setup_ollama.sh bench` measures the installed models on the actual board (it unloads each model after timing it and skips any that cannot fit).
+
+`select_base_model()` returns `SURVIVE_AI_BASE_MODEL` from `survive.conf` when set (validated, since it is spliced into the `FROM` line; `warn_if_too_big` shouts if it cannot fit), else the tier's base; `pull_models` pulls exactly that model plus the fallback. `pull-alt` fetches the tier's alternate; `check` lists installed models against the budget; the read-only `tier [ram_mb]` and `budget [ram_mb]` subcommands print the choice and are what the tests exercise. The tier labels shown by `install/wizard.sh` are plain strings — keep them in sync with `models_for_ram`.
+
+### Updating and diagnosing an installed Pi
+
+The dashboard runs from a **copy** at `/opt/survive/web`, under systemd units generated from `systemd/*.service` — so `git pull` alone changes nothing that is running. `scripts/update.sh` is the only supported update path: pull → rsync `web/` to `/opt/survive/web` (+ `.build`) → pip → `generate_services.sh` → restart dashboard and Ollama, start any enabled-but-down unit → `setup_ollama.sh setup` → `doctor.sh`. `setup/install.sh` is for first installs only (it upgrades system packages and reruns vendor installers); its `install_services()` now delegates to `generate_services.sh` so there is one code path for unit files. `scripts/doctor.sh` is read-only and safe to run any time; when adding a failure mode you have seen in the field, add a check there with the fixing command.
 
 ### Systemd (`systemd/*.service`)
 

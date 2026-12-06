@@ -21,14 +21,21 @@ Confirm the user has:
 
 RAM determines the AI model tier selected automatically at install:
 
-| RAM | Model | Download | Alternate (`setup_ollama.sh pull-alt`) |
-|-----|-------|----------|-----------|
-| < 6 GB | gemma4:e2b | 4.6 GB | qwen3.5:2b |
-| ≥ 6 GB | qwen3.5:4b | 3.3 GB | gemma4:e4b |
-| ≥ 14 GB | qwen3.5:9b | 6.6 GB | gemma4:12b |
+| RAM | Model | Needs in RAM | Alternate (`setup_ollama.sh pull-alt`) |
+|-----|-------|--------------|-----------|
+| < 6 GB | qwen3.5:2b-q4_K_M | 2.5 GB | gemma3:1b (1.2 GB) |
+| ≥ 6 GB | qwen3.5:4b | 4.1 GB | gemma4:e2b (5.1 GB) |
+| ≥ 14 GB | qwen3.5:9b | 6.7 GB | gemma4:12b (9.8 GB) |
 
-Pin a different base with `SURVIVE_AI_BASE_MODEL` in `config/survive.conf`;
-compare models on the actual Pi with `bash ai/setup_ollama.sh bench`.
+A model must fit in memory or Ollama kills it while loading — the "Needs"
+column is measured, and is larger than the download. `bash ai/setup_ollama.sh
+check` lists which installed models fit this Pi. Pin a different base with
+`SURVIVE_AI_BASE_MODEL` in `config/survive.conf`; compare models on the actual
+Pi with `bash ai/setup_ollama.sh bench`.
+
+**Updating an installed Pi:** `bash scripts/update.sh` (never re-run
+`setup/install.sh` for an update). **Something not working:** `bash
+scripts/doctor.sh` prints what is wrong and the command that fixes it.
 
 ## Phase 1 — Flash the OS
 
@@ -152,6 +159,8 @@ git -C ~/SurviveV1 pull && make start  # update the software
 | Service down | logs in `/tmp/*.log` or `journalctl -u survive-dashboard` |
 | survive.local unreachable | use IP; mDNS needs Avahi (installed by default on Pi OS) |
 | AI slow | expected — CPU inference; switch the model dropdown to llama3.2:1b, and check `SURVIVE_AI_THINK` is not `true` |
+| AI model "could not be loaded" | it does not fit in memory — `bash ai/setup_ollama.sh check`, then `bash scripts/update.sh` |
+| A tab or service stopped working | `bash scripts/doctor.sh` |
 | AI errors | `curl localhost:11434/api/tags` — is Ollama up? `ollama list` — model pulled? |
 | Download stalls | Ctrl+C then rerun with `--resume`; set SURVIVE_BANDWIDTH_LIMIT |
 | Disk full mid-download | disable categories in survive.conf, delete partials, `--resume` |

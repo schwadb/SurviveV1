@@ -153,6 +153,31 @@ bash sync/schedule_sync.sh
 
 ---
 
+## Updating the Software
+
+After pulling new code (or to repair a Pi that is misbehaving), run one command
+from the SurviveV1 folder, as your normal user:
+
+```bash
+bash scripts/update.sh
+```
+
+It pulls the latest code, copies the dashboard to `/opt/survive` (where it
+actually runs from), regenerates the service files — including an Ollama memory
+ceiling sized for this Pi — restarts what needs restarting, rebuilds the AI
+assistant on a model that fits this Pi's memory, and finishes with a health
+report. It never upgrades system packages or touches downloaded content, so do
+**not** re-run `setup/install.sh` for an update.
+
+If something is not working, the health report on its own is:
+
+```bash
+bash scripts/doctor.sh           # read-only; lists each problem and its fix
+bash scripts/doctor.sh --save    # also writes ~/survive_doctor.txt to share
+```
+
+---
+
 ## Updating Content
 
 ```bash

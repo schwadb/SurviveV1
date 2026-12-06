@@ -21,7 +21,13 @@ success() { echo -e "${GREEN}[OLLAMA]${NC} $*"; }
 warn()    { echo -e "${YELLOW}[OLLAMA]${NC} $*"; }
 
 # ── Detect total RAM in MB (used to gate model selection) ─────────────────────
+# SURVIVE_RAM_MB overrides detection — for containers and VMs whose
+# /proc/meminfo reports the host's memory rather than their own limit.
 total_ram_mb() {
+    if [[ "${SURVIVE_RAM_MB:-}" =~ ^[0-9]+$ ]]; then
+        echo "$SURVIVE_RAM_MB"
+        return
+    fi
     awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0
 }
 
@@ -78,30 +84,81 @@ start_ollama() {
     fi
 }
 
+# ── Memory: what Ollama may use, and what each model needs ───────────────────
+# Ollama (0.40) loads a model's weights AND its bundled vision encoder into
+# ordinary process memory — none of it is reclaimable file cache — so a model
+# either fits in RAM or its runner is killed while loading. The figures below
+# are measured resident sizes at num_ctx 4096 (MB), not download sizes; the
+# download-size guesses this script used before were 2-3x too low.
+model_need_mb() {
+    case "$1" in
+        gemma3:1b)          echo 1222 ;;
+        llama3.2:1b)        echo 1908 ;;
+        qwen3.5:0.8b)       echo 2212 ;;
+        qwen3.5:2b-q4_K_M)  echo 2472 ;;
+        llama3.2:3b)        echo 2813 ;;
+        qwen3.5:2b)         echo 3501 ;;
+        qwen3.5:4b)         echo 4081 ;;
+        gemma4:e2b)         echo 5100 ;;
+        qwen3.5:9b)         echo 6697 ;;
+        gemma4:e4b)         echo 7310 ;;
+        gemma4:12b)         echo 9826 ;;
+        *)                  echo 0 ;;      # unknown: cannot judge
+    esac
+}
+
+# Memory Ollama may use on a machine with $1 MB of RAM: everything except a
+# reserve for the OS, dashboard, Kiwix, Kolibri and Jellyfin.
+# scripts/generate_services.sh writes this into ollama.service as MemoryMax.
+# KEEP IN SYNC with ollama_memory_budget_mb() in web/common.py (a test
+# compares the two).
+ollama_budget_mb() {
+    local ram_mb="${1:-$(total_ram_mb)}" reserve
+    if   (( ram_mb < 3072  )); then reserve=512
+    elif (( ram_mb < 6144  )); then reserve=1024
+    elif (( ram_mb < 14336 )); then reserve=2048
+    else                            reserve=3072
+    fi
+    local budget=$(( ram_mb - reserve ))
+    (( budget >= 768 )) || budget=768
+    echo "$budget"
+}
+
+# True when model $1 fits a machine with $2 MB of RAM, with 256 MB to spare
+# for a long conversation's context. Unknown models are given the benefit of
+# the doubt.
+model_fits() {
+    local need
+    need=$(model_need_mb "$1")
+    (( need == 0 )) && return 0
+    (( need + 256 <= $(ollama_budget_mb "${2:-$(total_ram_mb)}") ))
+}
+
 # ── RAM tier -> model ─────────────────────────────────────────────────────────
 # CPU-only inference (Hailo-8L accelerates vision, not LLMs). Each RAM tier has
-# ONE primary base model and one alternate from the other family, so the two
-# can be compared on real hardware (`pull-alt`, then `bench`):
+# ONE primary base model and one alternate from another family, both chosen to
+# FIT that tier's memory budget, so the two can be compared on real hardware
+# (`pull-alt`, then `bench`):
 #
-#   RAM        primary      download   alternate    download
-#   < 6 GB     gemma4:e2b   4.6 GB     qwen3.5:2b   2.7 GB
-#   6-14 GB    qwen3.5:4b   3.3 GB     gemma4:e4b   6.6 GB
-#   >= 14 GB   qwen3.5:9b   6.6 GB     gemma4:12b   8.0 GB
-#   always     llama3.2:1b  1.3 GB     (fast fallback)
+#   RAM        budget    primary             needs    alternate    needs
+#   < 3 GB     ~1.4 GB   gemma3:1b           1.2 GB   llama3.2:1b  1.9 GB   (too small: expect trouble)
+#   3-6 GB     ~2.9 GB   qwen3.5:2b-q4_K_M   2.5 GB   gemma3:1b    1.2 GB
+#   6-14 GB    ~6.0 GB   qwen3.5:4b          4.1 GB   gemma4:e2b   5.1 GB
+#   >= 14 GB   ~13 GB    qwen3.5:9b          6.7 GB   gemma4:12b   9.8 GB
+#   always               llama3.2:1b         1.9 GB   (fast fallback)
 #
-# Downloads are the Ollama registry sizes (weights + vision encoder). Why these:
-# on independent benchmarks Qwen 3.5 4B/9B answer knowledge questions better
-# than the Gemma 4 model of the same tier at an equal or smaller download; at
-# the 2B size the one published Pi 5 measurement had Gemma 4 E2B about twice as
-# fast as Qwen 3.5 2B and more accurate, so the smallest tier stays on Gemma.
-# Nobody has published Pi 5 speeds for the larger pairs: measure with `bench`.
+# Why these: Qwen 3.5 4B/9B score higher on knowledge questions than the Gemma 4
+# model that fits the same tier. gemma4:e2b and gemma4:e4b, the old 4 GB and
+# 8 GB choices, need 5.1 GB and 7.3 GB — neither ever fit the Pi it was
+# assigned to. Speed on a Pi 5 is unmeasured for most of these: use `bench`.
 #
 # Echoes "<primary> <alternate>" for a RAM size in MB.
 models_for_ram() {
     local ram_mb="$1"
     if   (( ram_mb >= 14336 )); then echo "qwen3.5:9b gemma4:12b"
-    elif (( ram_mb >= 6144  )); then echo "qwen3.5:4b gemma4:e4b"
-    else                             echo "gemma4:e2b qwen3.5:2b"
+    elif (( ram_mb >= 6144  )); then echo "qwen3.5:4b gemma4:e2b"
+    elif (( ram_mb >= 3072  )); then echo "qwen3.5:2b-q4_K_M gemma3:1b"
+    else                             echo "gemma3:1b llama3.2:1b"
     fi
 }
 
@@ -133,6 +190,18 @@ select_alt_model() {
     if [[ "$base" == "${pair##* }" ]]; then echo "${pair%% *}"; else echo "${pair##* }"; fi
 }
 
+# Say so, loudly, when a model cannot fit — a pinned one, or one left over
+# from an older tier table.
+warn_if_too_big() {
+    local model="$1" ram_mb="${2:-$(total_ram_mb)}"
+    if ! model_fits "$model" "$ram_mb"; then
+        warn "$model needs ~$(model_need_mb "$model") MB but Ollama's budget on this ${ram_mb} MB machine is $(ollama_budget_mb "$ram_mb") MB."
+        warn "It will be killed while loading. Use the tier default instead: $(models_for_ram "$ram_mb" | cut -d' ' -f1)"
+        return 1
+    fi
+    return 0
+}
+
 # One tiny model always comes along: it answers in seconds when the primary is
 # too slow for an urgent question, and covers a failed primary download.
 FALLBACK_MODEL="llama3.2:1b"
@@ -159,11 +228,13 @@ pull_models() {
     # extras can never be loaded at once anyway (they exceed RAM).
     local models=("$primary" "$FALLBACK_MODEL")
     if [[ "${PULL_ALL:-false}" == "true" ]]; then
-        models=("qwen3.5:9b" "gemma4:12b" "qwen3.5:4b" "gemma4:e4b" \
-                "gemma4:e2b" "qwen3.5:2b" "$FALLBACK_MODEL")
-        warn "--all requested: pulling every tier (~33 GB)"
+        models=("qwen3.5:9b" "gemma4:12b" "qwen3.5:4b" "gemma4:e2b" \
+                "qwen3.5:2b-q4_K_M" "gemma3:1b" "$FALLBACK_MODEL")
+        warn "--all requested: pulling every tier (~27 GB); the larger ones will not load on a small Pi"
     else
         info "Base model -> $primary  (+ $FALLBACK_MODEL as a fast fallback)"
+        info "Memory: Ollama may use $(ollama_budget_mb "$ram_mb") MB here; $primary needs ~$(model_need_mb "$primary") MB"
+        warn_if_too_big "$primary" "$ram_mb" || true
         info "Alternate for this tier: $(select_alt_model "$ram_mb")  ('pull-alt' fetches it, 'bench' compares)"
     fi
 
@@ -179,18 +250,6 @@ pull_models() {
     done
 }
 
-# ── `ollama run` without hidden reasoning ────────────────────────────────────
-# Gemma 4 and Qwen 3.5 "think" before answering unless told not to, which on a
-# Pi is minutes of extra CPU per question. Ollama builds older than the flag
-# reject it, so probe before using it. Fills the THINK_ARGS array.
-THINK_ARGS=()
-detect_think_flag() {
-    THINK_ARGS=()
-    if ollama run --help 2>&1 | grep -q -- '--think'; then
-        THINK_ARGS=(--think=false)
-    fi
-}
-
 # ── Compare installed models on this hardware ─────────────────────────────────
 # Runs one short prompt through every installed model (thinking off, 120 tokens
 # max) and prints load time and generation speed, so the tier choice can be
@@ -204,12 +263,23 @@ bench_models() {
         return
     fi
     info "Prompt: $prompt"
-    info "First run of each model includes loading it from disk (LOAD column)."
+    info "Each model is loaded from disk (LOAD column), timed, then unloaded."
     printf '%-26s %8s %8s %8s  %s\n' "MODEL" "LOAD s" "TOKENS" "TOK/S" "ANSWER (start)"
+    local base_name
     while IFS= read -r model; do
+        # `survive:latest` is its base model plus a prompt; judge it by the base.
+        base_name="${model%:latest}"
+        [[ "$base_name" == "survive" ]] && base_name=$(select_base_model)
+        if [[ "${BENCH_ALL:-false}" != "true" ]] && ! model_fits "$base_name"; then
+            printf '%-26s skipped: needs ~%s MB, budget here is %s MB (BENCH_ALL=true to try anyway)\n' \
+                "$model" "$(model_need_mb "$base_name")" "$(ollama_budget_mb)"
+            continue
+        fi
+        # keep_alive 0: unload as soon as the answer is done, so the next model
+        # starts from free memory instead of competing with this one.
         body=$(python3 -c 'import json, sys
 print(json.dumps({"model": sys.argv[1], "prompt": sys.argv[2], "stream": False,
-                  "think": False, "options": {"num_predict": 120}}))' "$model" "$prompt")
+                  "think": False, "keep_alive": 0, "options": {"num_predict": 120}}))' "$model" "$prompt")
         curl -s --max-time 1200 http://localhost:11434/api/generate -d "$body" \
         | python3 -c 'import json, sys
 name = sys.argv[1]
@@ -232,6 +302,31 @@ print(f"{name:<26} {load:>8.1f} {tokens:>8d} {rate:>8.1f}  {answer}")' "$model" 
     echo ""
     info "To build the assistant on a different base: set SURVIVE_AI_BASE_MODEL in"
     info "config/survive.conf, then run: bash $0 setup"
+}
+
+# ── Which installed models can actually load here ────────────────────────────
+check_models() {
+    local ram_mb budget models model base_name need verdict
+    ram_mb=$(total_ram_mb); budget=$(ollama_budget_mb "$ram_mb")
+    info "RAM ${ram_mb} MB -> Ollama may use ${budget} MB. Tier default: $(select_base_model "$ram_mb")"
+    models=$(OLLAMA_MODELS="$MODELS_DIR" ollama list 2>/dev/null | tail -n +2 | awk '{print $1}')
+    if [[ -z "$models" ]]; then
+        warn "No models installed (or Ollama is not running)"
+        return
+    fi
+    printf '%-26s %10s  %s\n' "MODEL" "NEEDS MB" "VERDICT"
+    while IFS= read -r model; do
+        base_name="${model%:latest}"
+        need=$(model_need_mb "$base_name")
+        if [[ "$base_name" == "survive" ]]; then
+            verdict="the assistant (built on its base model; rebuild with: bash $0 setup)"
+            need="-"
+        elif (( need == 0 )); then verdict="unknown size — try it with: bash $0 bench"; need="?"
+        elif model_fits "$base_name" "$ram_mb"; then verdict="fits"
+        else verdict="TOO LARGE — will be killed on load; remove with: ollama rm $model"
+        fi
+        printf '%-26s %10s  %s\n' "$model" "$need" "$verdict"
+    done <<< "$models"
 }
 
 # ── Create survival-optimized Modelfile ──────────────────────────────────────
@@ -276,11 +371,25 @@ test_models() {
     done
 
     if [[ -n "$TEST_MODEL" ]]; then
-        info "Quick test with $TEST_MODEL..."
-        detect_think_flag
-        RESPONSE=$(OLLAMA_MODELS="$MODELS_DIR" ollama run "$TEST_MODEL" "${THINK_ARGS[@]}" \
-            "In one sentence: how do you purify water by boiling?" 2>/dev/null || echo "FAILED")
+        info "Quick test with $TEST_MODEL (first answer includes loading the model)..."
+        # Through the HTTP API, not `ollama run`: the CLI reads stdin whenever
+        # it is not a terminal (this script runs under `curl | bash`, from the
+        # updater, from systemd) and then waits forever for input that never
+        # comes. curl also gives the test a time limit.
+        RESPONSE=$(curl -s --max-time 300 http://localhost:11434/api/generate \
+            -d "{\"model\":\"$TEST_MODEL\",\"prompt\":\"In one sentence: how do you purify water by boiling?\",\"stream\":false,\"think\":false,\"options\":{\"num_predict\":80}}" \
+            | python3 -c 'import json, sys
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    print("FAILED (no answer within 5 minutes)")
+else:
+    print("FAILED: " + str(d["error"]) if d.get("error") else " ".join((d.get("response") or "").split()))' \
+            || echo "FAILED")
         echo "Response: $RESPONSE"
+        if [[ "$RESPONSE" == FAILED* ]]; then
+            warn "$TEST_MODEL did not answer. Check memory with: bash $0 check"
+        fi
     else
         warn "No testable model found"
     fi
@@ -305,7 +414,7 @@ main() {
     local cmd="${1:-setup}"
     # `tier` only reports the choice; everything else works in the models dir.
     case "$cmd" in
-        tier) ;;
+        tier|budget) ;;
         *) mkdir -p "$MODELS_DIR" ;;
     esac
     case "$cmd" in
@@ -313,6 +422,7 @@ main() {
             detect_hailo
             start_ollama
             pull_models
+            warn_if_too_big "$(select_base_model)" || true
             create_survival_model "$(select_base_model)"
             test_models
             print_usage
@@ -320,12 +430,15 @@ main() {
         pull) pull_models ;;
         pull-all) PULL_ALL=true pull_models ;;
         pull-alt) start_ollama && pull_one "$(select_alt_model)" ;;
+        check) check_models ;;
+        # Prints the MB Ollama may use on this machine, or for a given RAM in MB.
+        budget) ollama_budget_mb "${2:-$(total_ram_mb)}" ;;
         bench) start_ollama && bench_models "${2:-}" ;;
         # Prints "<base> <alternate>" for this machine, or for a given RAM in MB.
         tier) echo "$(select_base_model "${2:-$(total_ram_mb)}") $(select_alt_model "${2:-$(total_ram_mb)}")" ;;
         test) start_ollama && test_models ;;
         list) OLLAMA_MODELS="$MODELS_DIR" ollama list ;;
-        *) echo "Usage: $0 [setup|pull|pull-all|pull-alt|bench [\"prompt\"]|tier [ram_mb]|test|list]" ;;
+        *) echo "Usage: $0 [setup|pull|pull-all|pull-alt|bench [\"prompt\"]|check|tier [ram_mb]|budget [ram_mb]|test|list]" ;;
     esac
 }
 

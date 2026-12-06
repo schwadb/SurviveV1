@@ -25,6 +25,13 @@ _configured_storage = Path(os.environ.get("SURVIVE_STORAGE_PATH", "/mnt/survive"
 STORAGE_MOUNTED = _configured_storage.exists()
 STORAGE_PATH = _configured_storage if STORAGE_MOUNTED else DATA_DIR
 
+# Which build is running: scripts/update.sh writes the deployed git commit to
+# web/.build; a dev tree has no such file.
+try:
+    BUILD_ID = (WEB_DIR / ".build").read_text(encoding="utf-8").strip()[:64] or "dev"
+except OSError:
+    BUILD_ID = "dev"
+
 # Admin password hash written by scripts/set_admin_password.py. Guests never
 # log in; auth exists ONLY to elevate to admin (one password).
 ADMIN_PASSWORD_FILE = Path(os.environ.get(
@@ -63,7 +70,6 @@ def _env_flag(name: str, default: bool = False) -> bool:
 AI_THINK = _env_flag("SURVIVE_AI_THINK", default=False)
 
 # ── Misc limits ───────────────────────────────────────────────────────────────
-CACHE_TTL = 60.0  # seconds — how long content-stat / recent-file caches are valid
 # Search is capped to avoid walking 800 GB to exhaustion with zero matches.
 MAX_FILES_CHECKED = 500_000
 # Downloads and uploads must never fill the drive completely: Kiwix needs

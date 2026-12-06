@@ -447,19 +447,13 @@ SAMBA
 # ── Install systemd services ──────────────────────────────────────────────────
 install_services() {
     info "Installing systemd services..."
-    # The unit files ship with User=pi, but the real login may be anything
-    # (Raspberry Pi Imager lets users pick a name). Substitute the invoking
-    # user so services actually start on non-'pi' systems.
-    local svc_user="${SUDO_USER:-pi}"
-    id "$svc_user" &>/dev/null || svc_user="pi"
-    for unit in "$REPO_DIR"/systemd/*.service "$REPO_DIR"/systemd/*.timer; do
-        [[ -f "$unit" ]] || continue
-        sed -e "s/^User=pi$/User=${svc_user}/" \
-            -e "s|/home/pi/SurviveV1|${REPO_DIR}|g" "$unit" \
-            > "/etc/systemd/system/$(basename "$unit")"
-    done
-    info "Services will run as user: ${svc_user}"
-    systemctl daemon-reload
+    # generate_services.sh is the single place unit files are written: it
+    # substitutes the real login name, the storage path, each binary's actual
+    # location and Ollama's memory ceiling, and writes /etc/default/survive.
+    # This function used to copy the templates itself with only the first of
+    # those substitutions, so a fresh install and a later regenerate produced
+    # different units.
+    bash "$REPO_DIR/scripts/generate_services.sh"
     systemctl enable survive-dashboard.service
     systemctl enable kiwix.service
     systemctl enable jellyfin.service 2>/dev/null || true

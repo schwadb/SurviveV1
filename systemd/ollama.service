@@ -25,9 +25,13 @@ ExecStart=/usr/local/bin/ollama serve
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=30
-# Leave ~500 MB headroom for OS + Kiwix + dashboard on 4 GB Pi 5.
-MemoryHigh=3G
-MemoryMax=3500M
+# Memory ceiling. scripts/generate_services.sh replaces "infinity" with this
+# machine's RAM minus a reserve for the OS, dashboard, Kiwix, Kolibri and
+# Jellyfin (see ollama_budget_mb in ai/setup_ollama.sh). This used to be a
+# fixed 3 GB / 3.5 GB sized for a 4 GB Pi: on 8 and 16 GB boards it killed
+# every model the installer had just selected for them. No MemoryHigh: a model
+# over a soft limit is throttled into uselessness instead of failing clearly.
+MemoryMax=infinity
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=survive-ollama

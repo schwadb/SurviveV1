@@ -107,4 +107,6 @@ Using the excerpts above where relevant, answer concisely: ${QUERY}"
 else
     PROMPT="$QUERY"
 fi
-ollama run "$MODEL" "${THINK_ARGS[@]}" "$PROMPT"
+# </dev/null: with a prompt argument and a non-terminal stdin the CLI would
+# otherwise wait for piped input that is never coming.
+ollama run "$MODEL" "${THINK_ARGS[@]}" "$PROMPT" </dev/null

@@ -278,16 +278,23 @@
     <div class="status-dot" title="Offline — System Running"></div>
     <a href="/" class="nav-logo">SurviveV1<span>OFFLINE</span></a>
     <div class="nav-links">
-      <a href="/" class="{{ 'active' if request.endpoint == 'index' }}">Home</a>
-      <a href="/files" class="{{ 'active' if request.endpoint == 'browse_files' }}">Browse</a>
-      <a href="/ai" class="{{ 'active' if request.endpoint == 'ai_page' }}">AI Assistant</a>
-      <a href="/maps" class="{{ 'active' if request.endpoint == 'maps_page' }}">Maps</a>
-      <a href="/notes" class="{{ 'active' if request.endpoint in ('notes_page','note_view','note_new') }}">Notes</a>
-      <a href="/comms" class="{{ 'active' if request.endpoint and request.endpoint.startswith('comms') }}">Comms</a>
-      <a href="/apps" class="{{ 'active' if request.endpoint == 'apps_page' }}">Apps</a>
-      <a href="/drugs" class="{{ 'active' if request.endpoint in ('drugs_page','drug_detail') }}">Drugs</a>
-      <a href="/content" class="{{ 'active' if request.endpoint == 'content_page' }}">Library</a>
-      <a href="/status" class="{{ 'active' if request.endpoint == 'status_page' }}">Status</a>
+      {#- Highlight by URL path. This used to compare request.endpoint to
+          bare function names, which silently stopped matching when the
+          routes moved into blueprints ("index" became "core.index"). -#}
+      {%- set here = request.path -%}
+      {%- macro tab(href, label, exact=false) -%}
+      <a href="{{ href }}" class="{{ 'active' if here == href or (not exact and here.startswith(href ~ '/')) }}">{{ label }}</a>
+      {%- endmacro %}
+      {{ tab('/', 'Home', exact=true) }}
+      {{ tab('/files', 'Browse') }}
+      {{ tab('/ai', 'AI Assistant') }}
+      {{ tab('/maps', 'Maps') }}
+      {{ tab('/notes', 'Notes') }}
+      {{ tab('/comms', 'Comms') }}
+      {{ tab('/apps', 'Apps') }}
+      {{ tab('/drugs', 'Drugs') }}
+      {{ tab('/content', 'Library') }}
+      {{ tab('/status', 'Status') }}
       <a href="http://{{ request.host.split(':')[0] }}:{{ PORT_KIWIX }}" target="_blank">Wikipedia</a>
       <a href="http://{{ request.host.split(':')[0] }}:{{ PORT_KOLIBRI }}" target="_blank">Education</a>
       <a href="http://{{ request.host.split(':')[0] }}:{{ PORT_JELLYFIN }}" target="_blank">Videos</a>

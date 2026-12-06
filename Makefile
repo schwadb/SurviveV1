@@ -3,7 +3,7 @@
 #   make help      show all targets
 #   make dev       run the dashboard locally with demo storage
 # =============================================================================
-.PHONY: help install deps test lint smoke unit check start stop status dev download
+.PHONY: help install deps test lint smoke unit check start stop status dev download update doctor
 
 help:  ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -41,6 +41,12 @@ stop:  ## Stop all services
 
 status:  ## Show service status
 	bash scripts/status.sh
+
+update:  ## Update an installed Pi to this code (pull, deploy, restart, verify)
+	bash scripts/update.sh
+
+doctor:  ## Read-only health report; lists what is wrong and how to fix it
+	bash scripts/doctor.sh
 
 dev:  ## Run the dashboard locally on :8080 with demo storage in /tmp
 	mkdir -p /tmp/survive_dev
