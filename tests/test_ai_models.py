@@ -124,3 +124,69 @@ def test_tier_does_not_create_the_models_dir():
     existed = models_dir.exists()
     _tier(7900)
     assert models_dir.exists() == existed
+
+
+# ── Read-only storage detection (scripts/lib_storage.sh) ──────────────────────
+
+def _lib(snippet):
+    return subprocess.run(
+        ["bash", "-c", f'source "{REPO}/scripts/lib_storage.sh"; {snippet}'],
+        capture_output=True, text=True, timeout=30)
+
+
+@pytest.mark.parametrize("opts,readonly", [
+    ("ro,relatime", True),
+    ("rw,noatime,ro", True),
+    ("ro", True),
+    ("rw,relatime", False),
+    # ext4's "remount read-only on error" POLICY is not the read-only STATE:
+    ("rw,noatime,errors=remount-ro", False),
+    ("ro,noatime,errors=remount-ro", True),
+    # Seen on a real Pi after disk read errors — begins with rw:
+    ("rw,noatime,emergency_ro", True),
+    ("", False),
+])
+def test_mount_options_read_only_flag(opts, readonly):
+    result = _lib(f'mount_opts_readonly "{opts}" && echo yes || echo no')
+    assert result.stdout.strip() == ("yes" if readonly else "no")
+
+
+def test_storage_helpers_cope_with_a_path_that_is_not_mounted():
+    result = _lib('storage_is_readonly /definitely/not/a/path && echo yes || echo no')
+    assert result.returncode == 0 and result.stdout.strip() == "no"
+
+
+def test_setup_refuses_to_download_onto_an_unwritable_drive(tmp_path):
+    """`ollama pull` downloads every layer before failing on the manifest, so
+    an unwritable models dir must stop setup BEFORE any download."""
+    blocked = tmp_path / "blocked"
+    blocked.write_text("a file where the storage directory should be")
+    conf = REPO / "config" / "survive.conf"
+    assert not conf.exists()            # guarded by the module-level skipif
+    conf.write_text(f'SURVIVE_STORAGE_PATH="{blocked}"\n')
+    try:
+        result = subprocess.run(["bash", str(SCRIPT), "pull"], capture_output=True,
+                                text=True, timeout=30, stdin=subprocess.DEVNULL)
+    finally:
+        conf.unlink()
+    assert result.returncode == 1
+    assert "Cannot write to" in result.stdout + result.stderr
+    assert "Pulling" not in result.stdout
+
+
+def test_write_probe_is_a_real_write(tmp_path):
+    ok = _lib(f'dir_accepts_writes "{tmp_path}" && echo yes || echo no')
+    assert ok.stdout.strip() == "yes"
+    assert list(tmp_path.iterdir()) == []            # the probe file is removed
+    missing = _lib(f'dir_accepts_writes "{tmp_path}/nope" && echo yes || echo no')
+    assert missing.stdout.strip() == "no"
+
+
+@pytest.mark.parametrize("source,disk", [
+    ("/dev/sda", "sda"), ("/dev/sda1", "sda"), ("/dev/sdb12", "sdb"),
+    ("/dev/nvme0n1p2", "nvme0n1"), ("/dev/nvme0n1", "nvme0n1"), ("/dev/mmcblk0p2", "mmcblk0"),
+])
+def test_disk_name_from_partition(source, disk):
+    # Stand in for findmnt so the name logic can be tested without that mount.
+    result = _lib(f'findmnt() {{ echo "{source}"; }}; storage_disk_name /anything')
+    assert result.stdout.strip() == disk

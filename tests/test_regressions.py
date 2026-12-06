@@ -352,9 +352,115 @@ def test_workers_starting_together_share_one_secret_key(server, tmp_path, monkey
     assert list((tmp_path / "config").glob("*.tmp")) == []
 
 
+@pytest.mark.parametrize("content", [b"", b"\n", b"\x00" * 64, b"short"])
+def test_a_key_file_that_holds_no_key_is_replaced(server, tmp_path, monkeypatch, content):
+    """Seen on a real Pi: /drugs answered 500 while every other tab worked.
+    An empty .secret_key gives Flask no key, so any page that renders a form
+    (csrf_token() writes the session) fails. An unusable file must be replaced,
+    not trusted because it exists."""
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    monkeypatch.setattr(server, "WEB_DIR", tmp_path / "web")
+    key_file = tmp_path / "config" / ".secret_key"
+    key_file.parent.mkdir()
+    key_file.write_bytes(content)
+
+    class App:
+        secret_key = None
+
+    app = App()
+    server._configure_secret_key(app)
+    assert len(app.secret_key) == 64
+    assert key_file.read_text() == app.secret_key
+    assert key_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_good_key_file_is_kept(server, tmp_path, monkeypatch):
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    monkeypatch.setattr(server, "WEB_DIR", tmp_path / "web")
+    key_file = tmp_path / "config" / ".secret_key"
+    key_file.parent.mkdir()
+    key_file.write_text("k" * 40 + "\n")
+
+    class App:
+        secret_key = None
+
+    app = App()
+    server._configure_secret_key(app)
+    assert app.secret_key == "k" * 40
+    assert key_file.read_text() == "k" * 40 + "\n"
+
+
+def test_form_pages_render_for_a_first_time_visitor(client):
+    """The pages that call csrf_token() for an anonymous visitor."""
+    for path in ("/drugs", "/shared"):
+        assert client.get(path).status_code == 200, path
+
+
 # ── Is the running dashboard actually the new code? ────────────────────────────
 
 def test_health_reports_the_running_build(client, cfg):
     body = client.get("/health").get_json()
     assert body["status"] == "ok"
     assert body["build"] == cfg.BUILD_ID
+
+
+# ── "Lots of features stopped working" — the storage drive went read-only ──────
+# Linux remounts a filesystem read-only after a disk error. Reads still work,
+# so the dashboard looked healthy while every save failed and nothing said why.
+
+def test_read_only_drive_shows_a_banner_and_is_reported(common, client, monkeypatch):
+    common._readonly_cache.invalidate()
+    assert b"storage drive is read-only" not in client.get("/").data
+    assert client.get("/api/status").get_json()["storage"]["read_only"] is False
+
+    monkeypatch.setattr(common, "_mount_is_readonly", lambda mountinfo, path: True)
+    common._readonly_cache.invalidate()
+    try:
+        for path in ("/", "/status", "/notes", "/ai", "/drugs"):
+            page = client.get(path)
+            assert page.status_code == 200, path
+            assert b"storage drive is read-only" in page.data, path
+            assert b"scripts/doctor.sh" in page.data
+        assert client.get("/api/status").get_json()["storage"]["read_only"] is True
+    finally:
+        common._readonly_cache.invalidate()
+
+
+# Lines as /proc/self/mountinfo prints them. The third is the state seen on a
+# real Pi after disk read errors: findmnt showed "rw,noatime,emergency_ro".
+_MOUNTINFO = """\
+25 1 179:2 / / rw,noatime shared:1 - ext4 /dev/mmcblk0p2 rw
+36 25 8:0 / /mnt/survive {opts} shared:5 - ext4 /dev/sda {superopts}
+40 25 8:16 / /mnt/survive\\040two rw,noatime shared:6 - ext4 /dev/sdb rw
+"""
+
+
+@pytest.mark.parametrize("opts,superopts,expected", [
+    ("rw,noatime", "rw", False),
+    ("ro,noatime", "ro", True),
+    ("rw,noatime", "rw,emergency_ro", True),            # ext4 error state: still says rw
+    ("rw,noatime", "rw,errors=remount-ro", False),      # the policy, not the state
+])
+def test_read_only_state_is_read_from_mount_options(common, opts, superopts, expected):
+    info = _MOUNTINFO.format(opts=opts, superopts=superopts)
+    assert common._mount_is_readonly(info, "/mnt/survive") is expected
+    assert common._mount_is_readonly(info, "/mnt/survive/notes/x.md") is expected
+    assert common._mount_is_readonly(info, "/home/pi") is False          # root fs is rw
+    assert common._mount_is_readonly(info, "/mnt/survive two/a") is False  # its own, healthy, mount
+    assert common._mount_is_readonly(info, "/mnt/survive-other") is False  # prefix, not a child
+
+
+def test_emergency_read_only_is_detected_even_though_access_says_writable(common, monkeypatch):
+    """The trap: in ext4's emergency state access(2) still returns success, so
+    a check built on os.access (or `test -w`) reports a healthy drive."""
+    info = _MOUNTINFO.format(opts="rw,noatime", superopts="rw,emergency_ro")
+    monkeypatch.setattr(common.os, "access", lambda path, mode: True)
+    monkeypatch.setattr(common.Path, "read_text", lambda self, **kw: info)
+    monkeypatch.setattr(common.Path, "resolve", lambda self: common.Path("/mnt/survive"))
+    monkeypatch.setattr(common.Path, "is_dir", lambda self: True)
+    assert common._compute_storage_readonly() is True
+
+
+def test_missing_storage_is_not_called_read_only(common, monkeypatch, tmp_path):
+    monkeypatch.setattr(common, "STORAGE_PATH", tmp_path / "not-there")
+    assert common._compute_storage_readonly() is False

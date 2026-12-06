@@ -185,6 +185,59 @@ def _safe_walk(root: Path):
                 yield Path(dirpath) / name
 
 
+_READONLY_MOUNT_FLAGS = {"ro", "emergency_ro"}
+
+
+def _mount_is_readonly(mountinfo: str, path: str) -> bool:
+    """Whether the filesystem holding `path` is read-only, from the text of
+    /proc/self/mountinfo. Looks at both option fields, because the two states
+    live in different places: an ordinary read-only mount shows `ro` in the
+    per-mount options, while ext4's error state shows `emergency_ro` in the
+    superblock options next to a per-mount `rw` (seen on a real Pi as
+    "rw,noatime,emergency_ro")."""
+    best_len, best_opts = -1, set()
+    for line in mountinfo.splitlines():
+        fields = line.split()
+        if len(fields) < 10 or "-" not in fields:
+            continue
+        mount_point = fields[4].replace("\\040", " ")
+        inside = path == mount_point or path.startswith(mount_point.rstrip("/") + "/")
+        if inside and len(mount_point) > best_len:
+            sep = fields.index("-")
+            super_opts = fields[sep + 3] if len(fields) > sep + 3 else ""
+            best_len = len(mount_point)
+            best_opts = set(fields[5].split(",")) | set(super_opts.split(","))
+    return bool(best_opts & _READONLY_MOUNT_FLAGS)
+
+
+def _compute_storage_readonly() -> bool:
+    try:
+        if not STORAGE_PATH.is_dir():
+            return False
+        try:
+            mountinfo = Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            mountinfo = ""
+        if _mount_is_readonly(mountinfo, str(STORAGE_PATH.resolve())):
+            return True
+        # Fallback for systems without mountinfo. NOT sufficient by itself:
+        # in ext4's emergency state access(2) still answers "writable".
+        return not os.access(STORAGE_PATH, os.W_OK)
+    except OSError:
+        return False
+
+
+_readonly_cache = _TTLCache(10.0)
+
+
+def storage_is_readonly() -> bool:
+    """True when the storage drive cannot be written — in practice a drive
+    Linux switched to read-only after a disk error. Everything still reads,
+    so pages load while every save fails; the banner in base.html is how a
+    person finds out. Checked at most every 10 s."""
+    return _readonly_cache.get(_compute_storage_readonly)
+
+
 def get_storage_info():
     """Return disk usage for the storage path."""
     try:

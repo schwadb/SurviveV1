@@ -323,6 +323,12 @@
   &#9888; Storage drive not mounted &mdash; content may be missing. Connect drive and restart services.
 </div>
 {% endif %}
+{% if storage_readonly %}
+<div style="background:#da3633;color:#fff;padding:8px 20px;text-align:center;font-size:13px;font-weight:600;position:sticky;top:56px;z-index:99;">
+  &#9888; The storage drive is read-only &mdash; nothing can be saved (notes, pins, uploads, AI models) and some services cannot start.
+  This usually follows a disk error. On the Pi, run: <code style="background:rgba(0,0,0,.25);padding:1px 5px;border-radius:3px;">bash scripts/doctor.sh</code>
+</div>
+{% endif %}
 {% if in_captive_browser %}
 <div style="background:#1f6feb;color:#fff;padding:8px 20px;text-align:center;font-size:13px;font-weight:600;position:sticky;top:56px;z-index:99;">
   &#128241; You're in the Wi-Fi sign-in window. Open <a href="http://10.42.0.1:8080/" style="color:#fff;text-decoration:underline;">http://10.42.0.1:8080</a> in your normal browser for the full dashboard.
