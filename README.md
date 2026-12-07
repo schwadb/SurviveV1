@@ -214,7 +214,8 @@ bash ai/query.sh "How do I purify water without chemicals?"
 | Wikibooks + Wikivoyage | ~5 GB |
 | Stack Exchange (all) | ~80 GB |
 | Project Gutenberg | ~60 GB |
-| Khan Academy (Kolibri) | ~200 GB |
+| Khan Academy (ZIM) | ~170 GB |
+| Kolibri courses (CK-12, PhET) | ~8 GB |
 | Survival/medical videos | ~150 GB |
 | OpenStreetMap (world) | ~70 GB |
 | PDFs + manuals | ~20 GB |

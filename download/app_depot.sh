@@ -56,6 +56,10 @@ _fetch() {  # _fetch <url> <dest>
         --user-agent="$SURVIVE_UA" -O "$2" "$1"
 }
 
+# Failures in THIS run. The failed-downloads log is shared by every download
+# script and only ever grows, so "is it non-empty" says nothing about this run.
+FAILED=0
+
 dl_app() {  # dl_app <name> <url> <dest-file>
     local name="$1" url="$2" dest="$3"
     if [[ -f "$dest" ]] && _valid_app "$dest"; then
@@ -69,6 +73,7 @@ dl_app() {  # dl_app <name> <url> <dest-file>
         rm -f "$dest"
         warn "$name failed — will retry next run"
         echo "$(date '+%Y-%m-%d %H:%M:%S') FAILED [$name] $url" >> "$FAILED_LOG"
+        FAILED=$(( FAILED + 1 ))
         return 1
     fi
 }
@@ -92,6 +97,7 @@ if kiwix_url=$(resolve_latest "https://download.kiwix.org/release/kiwix-android/
     dl_app "Kiwix Android" "$kiwix_url" "$APP_DIR/android/kiwix.apk" || true
 else
     warn "Could not resolve the Kiwix Android APK from the mirror listing"
+    FAILED=$(( FAILED + 1 ))
 fi
 
 # F-Droid publishes a stable, unversioned download URL.
@@ -105,13 +111,20 @@ if kdesk_url=$(resolve_latest "https://download.kiwix.org/release/kiwix-desktop/
     dl_app "Kiwix Desktop (Windows)" "$kdesk_url" "$APP_DIR/windows/kiwix-desktop.zip" || true
 else
     warn "Could not resolve Kiwix Desktop from the mirror listing"
+    FAILED=$(( FAILED + 1 ))
 fi
 
-if vlc_url=$(resolve_latest "https://get.videolan.org/vlc/last/win64/" \
-        'vlc-[0-9.]+-win64\.exe'); then
+# download.videolan.org redirects straight to a mirror's file. get.videolan.org
+# (used before) answers a browser User-Agent with an HTML "your download will
+# start" page instead, which the .exe check then rightly threw away — so VLC
+# failed on every run.
+VLC_LISTING="${SURVIVE_VLC_LISTING_URL:-https://download.videolan.org/pub/videolan/vlc/last/win64/}"
+if vlc_url=$(resolve_latest "$VLC_LISTING" 'vlc-[0-9.]+-win64\.exe'); then
     dl_app "VLC (Windows)" "$vlc_url" "$APP_DIR/windows/vlc-win64.exe" || true
 else
     warn "Could not resolve the VLC Windows installer"
+    echo "$(date '+%Y-%m-%d %H:%M:%S') FAILED [VLC (Windows)] $VLC_LISTING" >> "$FAILED_LOG"
+    FAILED=$(( FAILED + 1 ))
 fi
 
 # ── Checksums + sideload notes ────────────────────────────────────────────────
@@ -146,5 +159,9 @@ WINDOWS
 Verify a file with SHA256SUMS (optional): sha256sum -c SHA256SUMS
 EOF
 
+if (( FAILED > 0 )); then
+    warn "App depot is INCOMPLETE: $FAILED app(s) could not be downloaded (named above)."
+    warn "The others are usable under $APP_DIR. Run this again to retry."
+    exit 1
+fi
 success "App depot ready under $APP_DIR"
-[[ -s "$FAILED_LOG" ]] && warn "Some apps failed — see $FAILED_LOG" || true

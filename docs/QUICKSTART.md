@@ -94,7 +94,7 @@ bash download/kolibri_content.sh         # Khan Academy (~200GB)
 | Wikipedia | 100 GB | ~3 hours |
 | Videos | 150 GB | ~4 hours |
 | Maps (US) | 20 GB | ~30 min |
-| Khan Academy | 200 GB | ~5 hours |
+| Khan Academy (ZIM) | 170 GB | ~5 hours |
 | PDFs/Books | 20 GB | ~30 min |
 
 ---

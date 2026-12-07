@@ -15,6 +15,10 @@ CONTENT_WIKIBOOKS="Y"
 CONTENT_STACKEXCHANGE="Y"
 CONTENT_GUTENBERG="Y"
 CONTENT_KOLIBRI="Y"
+# Khan Academy inside Kolibri (~68 GB). "auto" skips it when the Khan Academy
+# ZIM is already on the drive (same lessons, read through the Wikipedia tab);
+# "Y" always imports it, "N" never.
+KOLIBRI_KHAN="auto"
 CONTENT_VIDEOS="Y"
 CONTENT_MAPS="Y"
 CONTENT_PDFS="Y"
