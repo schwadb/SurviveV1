@@ -87,6 +87,9 @@ fi
 rm -f "$PARSE_ERR"
 info "openFDA lists ${#URLS[@]} partitions (~1.8 GB total)."
 
+# Any partition that could not be fetched makes this run a failure (exit 1),
+# so download_all.sh does not record the category as complete on a partial set.
+MISSING=0
 for url in "${URLS[@]}"; do
     fname=$(basename "$url")
     dest="$RAW_DIR/$fname"
@@ -98,6 +101,7 @@ for url in "${URLS[@]}"; do
     if ! _space_ok $((200 * 1024 * 1024)); then
         warn "[$fname] low disk space — skipping remaining partitions"
         echo "$(date '+%Y-%m-%d %H:%M:%S') FAILED [drug $fname] insufficient space" >> "$FAILED_LOG"
+        MISSING=$((MISSING + 1))
         break
     fi
     info "Downloading $fname ..."
@@ -107,15 +111,23 @@ for url in "${URLS[@]}"; do
         rm -f "$dest"
         warn "[$fname] download failed"
         echo "$(date '+%Y-%m-%d %H:%M:%S') FAILED [drug $fname] $url" >> "$FAILED_LOG"
+        MISSING=$((MISSING + 1))
     fi
 done
 
 info "Building the searchable drug index (this takes a while on a Pi)..."
+BUILD_OK=true
 if command -v python3 &>/dev/null; then
     nice -n 19 python3 "$REPO_DIR/scripts/build_drug_index.py" --storage "$STORAGE_PATH" \
-        || warn "Drug index build failed"
+        || { warn "Drug index build failed"; BUILD_OK=false; }
 else
     warn "python3 not found — cannot build the index"
+    BUILD_OK=false
 fi
 
+if (( MISSING > 0 )) || [[ "$BUILD_OK" != "true" ]]; then
+    (( MISSING > 0 )) && warn "$MISSING partition(s) could not be downloaded — run this again to fetch the rest."
+    warn "Drug reference is INCOMPLETE."
+    exit 1
+fi
 success "Drug reference ready. Browse it at the dashboard's /drugs page."

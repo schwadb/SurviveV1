@@ -118,8 +118,8 @@ has not started yet):
 
 ## GET /api/downloads
 
-Per-category content-download progress, assembled from `.download_progress`,
-content sizes, and the newest `.logs/*.log` tail.
+Per-category content-download state, assembled from `.download_progress`,
+content sizes, the process list and the download logs.
 
 ```bash
 curl http://localhost:8080/api/downloads
@@ -129,16 +129,38 @@ curl http://localhost:8080/api/downloads
 ```json
 {
   "categories": [
-    {"id": "kiwix", "name": "Wikipedia & ZIM", "budget_gb": 190,
-     "size_gb": 182.4, "status": "complete"}
+    {"id": "kiwix", "name": "Wikipedia, Gutenberg & ZIM", "budget_gb": 600,
+     "size_gb": 456.7, "measured": true, "has_content": true,
+     "status": "partial"},
+    {"id": "kolibri", "name": "Khan Academy (Kolibri)", "budget_gb": 200,
+     "size_gb": null, "measured": false, "has_content": false,
+     "status": "pending"}
   ],
-  "active_log": {"file": "kiwix.log", "line": "[DL] downloading wikipedia_en... 42%"},
-  "complete": 1,
-  "total": 7
+  "active_log": null,
+  "failed": {"count": 413, "last": "2026-08-22",
+             "files": ["/mnt/survive/.logs/failed_downloads.log"]},
+  "complete": 5,
+  "total": 10
 }
 ```
-`status` is one of `complete` (recorded in `.download_progress`),
-`in_progress` (its content dir has grown), or `pending`.
+
+`status` is one of:
+
+| Value | Meaning | Label on the Status page |
+|-------|---------|--------------------------|
+| `complete` | The category finished a `download_all.sh` run with exit 0 (recorded in `.download_progress`). | COMPLETE |
+| `in_progress` | Not complete, and its download script has a live process right now. | DOWNLOADING |
+| `partial` | Files are on the drive, nothing is running, and it has never been confirmed complete — e.g. it was fetched with its own script, or its last run ended with an error. `bash download/download_all.sh --only <id>` finishes or confirms it. | NOT CONFIRMED |
+| `pending` | Nothing there. | NOT DOWNLOADED |
+
+- `size_gb` is `null` and `measured` is `false` for a category whose folder
+  the storage scan skips (Kolibri); `has_content` then comes from a cheap
+  look at one folder.
+- `budget_gb` is a rough size estimate, not a target.
+- `active_log` is the last line of a download log written in the last
+  15 minutes, or `null`. `failed_downloads.log` is never shown as activity.
+- `failed.count` is the number of distinct items the download scripts logged
+  as failed (dead links, mostly). A `complete` category can still lack them.
 
 ---
 

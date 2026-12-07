@@ -200,7 +200,7 @@ def test_history_empty_ok(ai):
 def test_download_status_all_pending_without_progress_file(sysm):
     status = sysm._compute_download_status()
     assert status["total"] == len(sysm.DOWNLOAD_CATEGORIES)
-    assert all(c["status"] in ("pending", "in_progress") for c in status["categories"])
+    assert all(c["status"] in ("pending", "partial") for c in status["categories"])
 
 
 def test_download_status_reads_progress_and_ignores_garbage(storage, sysm):

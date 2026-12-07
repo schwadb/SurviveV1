@@ -53,16 +53,32 @@ CONTENT_BUDGET_GB = 800  # target total content size in GB
 # row measures only the small curated EPUB folder (books/). Likewise Khan
 # Academy now ships as a ZIM (zim/education/), counted under the kiwix row.
 DOWNLOAD_CATEGORIES = [
-    {"id": "kiwix",         "name": "Wikipedia, Gutenberg & ZIM", "budget_gb": 600, "dir": "zim"},
-    {"id": "videos",        "name": "Survival Videos",     "budget_gb": 150, "dir": "videos"},
-    {"id": "books",         "name": "E-Books (EPUB)",      "budget_gb": 1,   "dir": "books"},
-    {"id": "maps",          "name": "Offline Maps",        "budget_gb": 70,  "dir": "maps"},
-    {"id": "kolibri",       "name": "Khan Academy (Kolibri)", "budget_gb": 200, "dir": "kolibri"},
-    {"id": "gaps",          "name": "Expert Gap Content",  "budget_gb": 15,  "dir": "pdfs"},
-    {"id": "mental_health", "name": "Mental Health",       "budget_gb": 5,   "dir": "pdfs"},
-    {"id": "apps",          "name": "Offline App Depot",   "budget_gb": 2,   "dir": "apps"},
-    {"id": "drugs",         "name": "Drug Reference",      "budget_gb": 3,   "dir": "drugs"},
-    {"id": "comms",         "name": "Comms Tools",         "budget_gb": 1,   "dir": "comms"},
+    # id      = the run_category name in download/download_all.sh (must match)
+    # script  = the download/ script that fetches it (used to tell whether a
+    #           download is running right now)
+    # dir     = where its size is read from the storage scan
+    # probe   = for directories the scan deliberately skips: a subfolder that
+    #           is non-empty only once real content has been imported
+    {"id": "kiwix",         "name": "Wikipedia, Gutenberg & ZIM", "budget_gb": 600, "dir": "zim",
+     "script": "kiwix_content.sh"},
+    {"id": "videos",        "name": "Survival Videos",     "budget_gb": 150, "dir": "videos",
+     "script": "videos.sh"},
+    {"id": "books",         "name": "E-Books (EPUB)",      "budget_gb": 1,   "dir": "books",
+     "script": "books_pdfs.sh"},
+    {"id": "maps",          "name": "Offline Maps",        "budget_gb": 70,  "dir": "maps",
+     "script": "maps.sh"},
+    {"id": "kolibri",       "name": "Khan Academy (Kolibri)", "budget_gb": 200, "dir": "kolibri",
+     "script": "kolibri_content.sh", "probe": "kolibri/content/storage"},
+    {"id": "gaps",          "name": "Expert Gap Content",  "budget_gb": 15,  "dir": "pdfs",
+     "script": "gaps_content.sh"},
+    {"id": "mental_health", "name": "Mental Health",       "budget_gb": 5,   "dir": "pdfs",
+     "script": "mental_health.sh"},
+    {"id": "apps",          "name": "Offline App Depot",   "budget_gb": 2,   "dir": "apps",
+     "script": "app_depot.sh"},
+    {"id": "drugs",         "name": "Drug Reference",      "budget_gb": 3,   "dir": "drugs",
+     "script": "drug_reference.sh"},
+    {"id": "comms",         "name": "Comms Tools",         "budget_gb": 1,   "dir": "comms",
+     "script": "comms.sh"},
 ]
 
 # ── Knowledge categories ───────────────────────────────────────────────────────

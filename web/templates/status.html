@@ -143,23 +143,52 @@
     <div class="card-title">Downloads
       (<span id="dlComplete">{{ downloads.complete }}</span>/{{ downloads.total }} complete)</div>
     {% for cat in downloads.categories %}
-    {% set pct = [(cat.size_gb / cat.budget_gb * 100)|round, 100]|min if cat.budget_gb else 0 %}
+    {% set pct = [(cat.size_gb / cat.budget_gb * 100)|round, 100]|min if (cat.measured and cat.budget_gb) else 0 %}
     <div class="content-row" data-dl-cat="{{ cat.id }}">
       <div class="content-info">
         <div class="content-name">{{ cat.name }}</div>
-        <div class="content-meta">{{ cat.size_gb }} / {{ cat.budget_gb }} GB</div>
+        <div class="content-meta" data-dl-meta="{{ cat.id }}">
+          {%- if cat.measured %}{{ cat.size_gb }} GB on the drive &middot; rough budget {{ cat.budget_gb }} GB
+          {%- elif cat.has_content %}content installed &middot; size not measured
+          {%- else %}nothing downloaded{% endif -%}
+        </div>
+        {% if cat.measured %}
         <div class="progress" style="height:5px; margin-top:5px;">
           <div class="progress-bar" style="width:{{ pct }}%; height:5px;"></div>
         </div>
+        {% endif %}
+        {% if cat.status == 'partial' %}
+        <div style="font-size:11px; color:var(--text-dim); margin-top:4px;">
+          To finish or confirm:
+          <code style="background:var(--surface2); padding:1px 5px; border-radius:4px;">bash download/download_all.sh --only {{ cat.id }}</code>
+        </div>
+        {% endif %}
       </div>
       <span class="badge {{ 'badge-green' if cat.status == 'complete'
-                            else 'badge-yellow' if cat.status == 'in_progress'
-                            else 'badge-red' }}" data-dl-badge="{{ cat.id }}">
+                            else 'badge-red' if cat.status == 'pending'
+                            else 'badge-yellow' }}" data-dl-badge="{{ cat.id }}">
         {{ 'COMPLETE' if cat.status == 'complete'
-           else 'DOWNLOADING' if cat.status == 'in_progress' else 'PENDING' }}
+           else 'DOWNLOADING' if cat.status == 'in_progress'
+           else 'NOT CONFIRMED' if cat.status == 'partial' else 'NOT DOWNLOADED' }}
       </span>
     </div>
     {% endfor %}
+    <div style="margin-top:12px; font-size:12px; color:var(--text-dim); line-height:1.6;">
+      <strong>COMPLETE</strong>: finished a full download run without an error.
+      <strong>NOT CONFIRMED</strong>: files are on the drive, but that category has not
+      finished a run cleanly, or was downloaded with its own script.
+      The budgets are rough size estimates, not targets to reach.
+    </div>
+    {% if downloads.failed.count %}
+    <div style="margin-top:8px; font-size:12px; color:var(--text-dim); line-height:1.6;">
+      &#9888;&#65039; <strong>{{ downloads.failed.count }}</strong> item(s) have failed to download at least once
+      (log last written {{ downloads.failed.last }}) &mdash; usually links that no longer exist.
+      A category can be COMPLETE and still lack these. List them:
+      {% for f in downloads.failed.files %}
+      <code style="background:var(--surface2); padding:1px 5px; border-radius:4px;">cat {{ f }}</code>
+      {% endfor %}
+    </div>
+    {% endif %}
     {% if downloads.active_log %}
     <div style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border);
                 font-family:var(--mono); font-size:11px; color:var(--text-dim);
@@ -356,7 +385,8 @@ function applyStatus(data) {
 const DL_BADGE = {
   complete:    ['badge badge-green',  'COMPLETE'],
   in_progress: ['badge badge-yellow', 'DOWNLOADING'],
-  pending:     ['badge badge-red',    'PENDING'],
+  partial:     ['badge badge-yellow', 'NOT CONFIRMED'],
+  pending:     ['badge badge-red',    'NOT DOWNLOADED'],
 };
 
 // Update the Downloads card in place from /api/downloads.
@@ -373,8 +403,12 @@ function applyDownloads(data) {
     const row = document.querySelector(`[data-dl-cat="${cat.id}"]`);
     if (row) {
       const bar = row.querySelector('.progress-bar');
-      if (bar && cat.budget_gb) {
+      if (bar && cat.measured && cat.budget_gb) {
         bar.style.width = Math.min(Math.round(cat.size_gb / cat.budget_gb * 100), 100) + '%';
+      }
+      const meta = row.querySelector('[data-dl-meta]');
+      if (meta && cat.measured) {
+        meta.textContent = cat.size_gb + ' GB on the drive \u00b7 rough budget ' + cat.budget_gb + ' GB';
       }
     }
   });

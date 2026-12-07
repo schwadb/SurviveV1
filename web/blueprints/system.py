@@ -9,8 +9,10 @@ common._read_job_state because gunicorn workers share no memory.
 """
 
 import os
+import re
 import shutil
 import subprocess
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -20,6 +22,7 @@ from flask import (
 from werkzeug.security import check_password_hash
 
 from common import (
+    CONTENT_DIRS,
     _ANSI_RE,
     _TTLCache,
     _admin_hash,
@@ -102,17 +105,34 @@ def api_recent():
     return jsonify(get_recent_downloads())
 
 
+# Download logs that record failures rather than activity.
+_FAILED_LOGS = (".logs/failed_downloads.log", "zim/.failed_downloads.log")
+_ACTIVE_LOG_MAX_AGE = 15 * 60     # a log untouched this long is history
+_LOG_TIMESTAMP_RE = re.compile(r"^\S+(?: \d\d:\d\d:\d\d)?\s+")
+
+
 def _tail_active_log():
-    """Return {file, line} for the last activity line of the newest download
-    log, or None. Reads only the file's tail — logs can be hundreds of MB."""
+    """Return {file, line} for the last line of the download log being written
+    NOW, or None. A log nobody has touched for 15 minutes is not activity —
+    the card used to show a months-old "FAILED ..." line from
+    failed_downloads.log as if a download were under way. Reads only the
+    file's tail: logs can be hundreds of MB."""
     logs_dir = STORAGE_PATH / ".logs"
+    newest, newest_mtime = None, 0.0
     try:
-        log_files = [p for p in logs_dir.iterdir() if p.is_file()] if logs_dir.exists() else []
+        candidates = list(logs_dir.iterdir()) if logs_dir.exists() else []
     except OSError:
         return None
-    if not log_files:
+    for path in candidates:
+        if path.name == "failed_downloads.log":
+            continue
+        try:
+            if path.is_file() and path.stat().st_mtime > newest_mtime:
+                newest, newest_mtime = path, path.stat().st_mtime
+        except OSError:
+            continue
+    if newest is None or time.time() - newest_mtime > _ACTIVE_LOG_MAX_AGE:
         return None
-    newest = max(log_files, key=lambda p: p.stat().st_mtime)
     try:
         size = newest.stat().st_size
         with open(newest, "rb") as fh:
@@ -126,9 +146,79 @@ def _tail_active_log():
     return {"file": newest.name, "line": _ANSI_RE.sub("", lines[-1]).strip()}
 
 
+def _running_download_scripts() -> set:
+    """File names of download scripts that have a live process right now,
+    read from /proc. This is what "DOWNLOADING" has to mean: the card used to
+    say it for any category that merely had files on the drive."""
+    wanted = {cat["script"] for cat in DOWNLOAD_CATEGORIES}
+    found = set()
+    try:
+        pids = [name for name in os.listdir("/proc") if name.isdigit()]
+    except OSError:
+        return found
+    for pid in pids:
+        try:
+            raw = Path("/proc", pid, "cmdline").read_bytes()
+        except OSError:
+            continue
+        for arg in raw.split(b"\0")[:6]:
+            name = os.path.basename(arg.decode("utf-8", errors="replace"))
+            if name in wanted:
+                found.add(name)
+    return found
+
+
+def _failed_downloads() -> dict:
+    """{count, last, files}: distinct items the download scripts logged as
+    failed. A category is marked complete when its script exits cleanly, and
+    most scripts carry on past a dead link — so "complete" can still be
+    missing these."""
+    items, last, files = set(), 0.0, []
+    for rel in _FAILED_LOGS:
+        path = STORAGE_PATH / rel
+        try:
+            stat = path.stat()
+            with open(path, "rb") as fh:
+                fh.seek(max(0, stat.st_size - 1_000_000))
+                text = fh.read().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        found = {_LOG_TIMESTAMP_RE.sub("", ln.strip(), count=1)
+                 for ln in text.splitlines() if ln.strip()}
+        if found:
+            items |= found
+            last = max(last, stat.st_mtime)
+            files.append(str(path))
+    return {
+        "count": len(items),
+        "last": datetime.fromtimestamp(last).strftime("%Y-%m-%d") if last else None,
+        "files": files,
+    }
+
+
+def _dir_has_entries(path: Path) -> bool:
+    try:
+        with os.scandir(path) as entries:
+            return next(entries, None) is not None
+    except OSError:
+        return False
+
+
 def _compute_download_status() -> dict:
-    """Assemble per-category download progress from artifacts the downloader
-    already writes (.download_progress + content sizes + .logs tail)."""
+    """Per-category download state, from what is actually on disk and running.
+
+    complete     the category finished a download_all.sh run with exit 0
+                 (.download_progress). Running its script directly does not
+                 mark it: `download_all.sh --only <id>` does.
+    in_progress  not complete, and its download script is running NOW
+    partial      files are on the drive, nothing is running, and it has never
+                 been confirmed complete
+    pending      nothing there
+
+    Sizes come from the storage scan. Directories that scan skips (Kolibri)
+    have no size: "measured" is False and "has_content" comes from a cheap
+    look at one folder instead of reporting a false 0 GB / PENDING.
+    """
     progress_file = STORAGE_PATH / ".download_progress"
     completed = set()
     try:
@@ -140,13 +230,22 @@ def _compute_download_status() -> dict:
         pass
 
     stats = get_content_stats()  # last scan result; never blocks on a walk
+    running = _running_download_scripts()
     cats = []
     for cat in DOWNLOAD_CATEGORIES:
-        size_gb = stats.get(cat["dir"], {}).get("size_gb", 0)
+        measured = cat["dir"] in CONTENT_DIRS
+        if measured:
+            size_gb = stats.get(cat["dir"], {}).get("size_gb", 0) or 0
+            has_content = size_gb > 0
+        else:
+            size_gb = None
+            has_content = _dir_has_entries(STORAGE_PATH / cat.get("probe", cat["dir"]))
         if cat["id"] in completed:
             status = "complete"
-        elif size_gb and size_gb > 0:
+        elif cat["script"] in running:
             status = "in_progress"
+        elif has_content:
+            status = "partial"
         else:
             status = "pending"
         cats.append({
@@ -154,12 +253,15 @@ def _compute_download_status() -> dict:
             "name": cat["name"],
             "budget_gb": cat["budget_gb"],
             "size_gb": size_gb,
+            "measured": measured,
+            "has_content": has_content,
             "status": status,
         })
 
     return {
         "categories": cats,
         "active_log": _tail_active_log(),
+        "failed": _failed_downloads(),
         "complete": sum(1 for c in cats if c["status"] == "complete"),
         "total": len(cats),
     }

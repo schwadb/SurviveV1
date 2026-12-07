@@ -3,13 +3,19 @@ and the model-tier change. Each test names the symptom it guards against."""
 
 import io
 import json
+import os
 import re
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
+from pathlib import Path
 
 import pytest
+
+REPO = Path(__file__).resolve().parent.parent
 
 
 # ── "No tab is highlighted any more" ───────────────────────────────────────────
@@ -464,3 +470,146 @@ def test_emergency_read_only_is_detected_even_though_access_says_writable(common
 def test_missing_storage_is_not_called_read_only(common, monkeypatch, tmp_path):
     monkeypatch.setattr(common, "STORAGE_PATH", tmp_path / "not-there")
     assert common._compute_storage_readonly() is False
+
+
+# ── The Status page's Downloads card must describe what is really there ────────
+
+@pytest.fixture
+def dl_storage(sysm, tmp_path, monkeypatch):
+    """An empty storage dir for the status blueprint alone (the session-wide
+    one is shared with tests that fill it with files)."""
+    monkeypatch.setattr(sysm, "STORAGE_PATH", tmp_path)
+    return tmp_path
+
+
+def _dl(sysm, monkeypatch, sizes=None, running=()):
+    """_compute_download_status() with a fixed scan result and process list."""
+    sizes = sizes or {}
+    monkeypatch.setattr(sysm, "get_content_stats", lambda: {
+        d: {"count": 1, "size_gb": gb, "exists": True} for d, gb in sizes.items()})
+    monkeypatch.setattr(sysm, "_running_download_scripts", lambda: set(running))
+    status = sysm._compute_download_status()
+    return status, {c["id"]: c for c in status["categories"]}
+
+
+def test_files_on_disk_do_not_mean_a_download_is_running(sysm, dl_storage, monkeypatch):
+    """Seen on a real Pi: 'DOWNLOADING' on four categories with nothing running.
+    It only meant 'has files but was never marked complete'."""
+    _, cats = _dl(sysm, monkeypatch, sizes={"zim": 456.71, "drugs": 1.75})
+    assert cats["kiwix"]["status"] == "partial"
+    assert cats["drugs"]["status"] == "partial"
+    assert cats["videos"]["status"] == "pending"
+
+
+def test_downloading_means_the_script_is_running(sysm, dl_storage, monkeypatch):
+    _, cats = _dl(sysm, monkeypatch, sizes={"zim": 10}, running={"kiwix_content.sh", "videos.sh"})
+    assert cats["kiwix"]["status"] == "in_progress"
+    assert cats["videos"]["status"] == "in_progress"       # just started, nothing on disk yet
+    assert cats["maps"]["status"] == "pending"
+
+
+def test_a_completed_category_stays_complete_while_it_is_refreshed(sysm, dl_storage, monkeypatch):
+    (dl_storage / ".download_progress").write_text("videos\n")
+    status, cats = _dl(sysm, monkeypatch, sizes={"videos": 204.19}, running={"videos.sh"})
+    assert cats["videos"]["status"] == "complete"
+    assert status["complete"] == 1
+
+
+def test_kolibri_is_not_reported_as_zero_gb_pending(sysm, dl_storage, monkeypatch):
+    """The storage scan skips kolibri/ on purpose, so its size is unknown —
+    which the card showed as '0 / 200 GB, PENDING' however much was installed."""
+    _, cats = _dl(sysm, monkeypatch)
+    assert cats["kolibri"]["measured"] is False and cats["kolibri"]["size_gb"] is None
+    assert cats["kolibri"]["status"] == "pending"
+    # Kolibri's own databases exist as soon as it has run once; only imported
+    # channel content counts.
+    (dl_storage / "kolibri").mkdir()
+    (dl_storage / "kolibri" / "db.sqlite3").write_text("x")
+    _, cats = _dl(sysm, monkeypatch)
+    assert cats["kolibri"]["status"] == "pending"
+    (dl_storage / "kolibri" / "content" / "storage" / "a").mkdir(parents=True)
+    _, cats = _dl(sysm, monkeypatch)
+    assert cats["kolibri"]["has_content"] is True
+    assert cats["kolibri"]["status"] == "partial"
+
+
+def test_failed_downloads_are_counted_once_per_item(sysm, dl_storage, monkeypatch):
+    """Two categories were COMPLETE on a Pi whose log held 413 failed items."""
+    logs = dl_storage / ".logs"
+    logs.mkdir(exist_ok=True)
+    (logs / "failed_downloads.log").write_text(
+        "2026-08-22 12:07:06 FAILED [Peace Corps: PC_Agroforestry] https://example.org/a.pdf\n"
+        "2026-08-23 09:00:00 FAILED [Peace Corps: PC_Agroforestry] https://example.org/a.pdf\n"
+        "2026-08-22 12:07:17 FAILED [WHO Field Guide] https://example.org/b.pdf\n")
+    (dl_storage / "zim").mkdir(exist_ok=True)
+    (dl_storage / "zim" / ".failed_downloads.log").write_text(
+        "2026-08-22T12:00:00-05:00 wikipedia_en_all :: checksum mismatch\n")
+    status, _ = _dl(sysm, monkeypatch)
+    assert status["failed"]["count"] == 3
+    assert len(status["failed"]["files"]) == 2
+    assert re.fullmatch(r"\d{4}-\d\d-\d\d", status["failed"]["last"])
+
+
+def test_no_failure_logs_means_no_failures(sysm, dl_storage, monkeypatch):
+    status, _ = _dl(sysm, monkeypatch)
+    assert status["failed"] == {"count": 0, "last": None, "files": []}
+
+
+def test_an_old_log_is_not_shown_as_current_activity(sysm, dl_storage, monkeypatch):
+    """The card showed a months-old 'FAILED ...' line as if it were live."""
+    logs = dl_storage / ".logs"
+    logs.mkdir(exist_ok=True)
+    failed = logs / "failed_downloads.log"
+    failed.write_text("2026-08-22 12:07:23 FAILED [Red Cross] https://example.org/x.pdf\n")
+    old = logs / "videos.log"
+    old.write_text("[download] 100% of 12.3MiB\n")
+    stale = time.time() - 3600
+    os.utime(old, (stale, stale))
+    assert sysm._tail_active_log() is None                  # failures and history are not activity
+    os.utime(old, None)
+    assert sysm._tail_active_log() == {"file": "videos.log", "line": "[download] 100% of 12.3MiB"}
+
+
+def test_download_scripts_are_found_in_the_process_list(sysm):
+    """Reads /proc: this test process is not a download script; a child is."""
+    assert sysm._running_download_scripts() == set()
+    script = REPO / "download" / "videos.sh"
+    assert script.exists()
+    # Same shape as `bash download/videos.sh ...`: the script path is in argv.
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", str(script)])
+    try:
+        time.sleep(0.2)
+        assert sysm._running_download_scripts() == {"videos.sh"}
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_download_categories_match_the_orchestrator():
+    """Ids must be download_all.sh's run_category names, and each script the
+    one it runs — the card reads completion by id and liveness by script."""
+    from constants import DOWNLOAD_CATEGORIES
+    text = (REPO / "download" / "download_all.sh").read_text()
+    wired = dict(re.findall(r"^\s*run_category\s+(\S+)\s+\S+\s+(\S+\.sh)", text, re.M))
+    assert {c["id"]: c["script"] for c in DOWNLOAD_CATEGORIES} == wired
+    for cat in DOWNLOAD_CATEGORIES:
+        assert (REPO / "download" / cat["script"]).exists()
+
+
+def test_status_page_renders_every_download_state(client, sysm, dl_storage, monkeypatch):
+    (dl_storage / ".download_progress").write_text("videos\n")
+    monkeypatch.setattr(sysm, "get_content_stats", lambda: {
+        "zim": {"count": 9, "size_gb": 456.71, "exists": True},
+        "videos": {"count": 9, "size_gb": 204.19, "exists": True}})
+    monkeypatch.setattr(sysm, "_running_download_scripts", lambda: {"maps.sh"})
+    sysm._downloads_cache.invalidate()
+    try:
+        page = client.get("/status")
+    finally:
+        sysm._downloads_cache.invalidate()
+    assert page.status_code == 200
+    html = page.get_data(as_text=True)
+    for label in ("COMPLETE", "DOWNLOADING", "NOT CONFIRMED", "NOT DOWNLOADED"):
+        assert label in html, label
+    assert "download_all.sh --only kiwix" in html
+    assert "size not measured" not in html and "nothing downloaded" in html   # kolibri: empty
