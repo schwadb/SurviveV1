@@ -173,6 +173,11 @@ return that sector. Look at the sector numbers:
   still reads.
 - **Different sectors every time, with USB resets:** more likely the cable,
   enclosure or power than the drive.
+- **Every read fails, even sector 0, with `timing out command`, `Unit Not
+  Ready` or `detected capacity change ... to 0`:** the drive has gone silent.
+  That is a different problem with a different fix — see
+  [The drive stops answering](#the-drive-stops-answering) below, and do not
+  run `fsck` while it is in that state.
 
 Do these in order. Nothing here writes to the failing drive.
 
@@ -226,13 +231,75 @@ bash scripts/update.sh --no-pull
 - `umount` says *target is busy*: something still has a file open.
   `sudo fuser -vm /mnt/survive` lists what; stop it and retry.
 - FSTYPE is `exfat`: use `sudo fsck.exfat -y /dev/sda1`. `ntfs`: `sudo ntfsfix /dev/sda1`.
-- Do **not** just reboot to clear it: if the automatic check at boot finds
-  something it will not fix unattended, a Pi with no screen attached stops in
-  emergency mode and drops off the network.
+- A reboot does not repair it. The installer mounts the drive with `nofail`,
+  so a reboot is safe (the Pi still starts if the drive does not mount), but
+  it neither fixes the filesystem nor power-cycles a USB enclosure. If you
+  added the drive to `/etc/fstab` yourself **without** `nofail`, do not
+  reboot: a failed check at boot stops a Pi with no screen in emergency mode,
+  off the network.
 
 **3. If it comes back:** it is hardware — power supply, cable, enclosure or the
 drive. `sudo apt install smartmontools && sudo smartctl -a /dev/sda` reports the
 drive's own health counters.
+
+### The drive stops answering
+
+The kernel log (`sudo dmesg | tail -40`) shows lines like these, and `lsblk`
+may show the drive with a size of `0B`:
+
+```
+sd 0:0:0:0: [sda] tag#3 timing out command, waited 180s
+sd 0:0:0:0: [sda] Unit Not Ready
+sda: detected capacity change from 2000409264 to 0
+I/O error, dev sda, sector 0 op 0x0:(READ)
+```
+
+The drive is not reporting a bad spot; it is not answering at all. With an
+SSD in a USB dock or enclosure this is the dock, the cable or the power far
+more often than the SSD. `e2fsck` then says *"Input/output error while trying
+to open"* and suggests an alternate superblock — **ignore that**: the
+filesystem is not damaged, the drive is absent.
+
+```bash
+# 1. Is the USB link itself healthy, and at what speed?
+lsusb -t | grep -B1 "Mass Storage"         # 5000M = USB 3, 480M = USB 2
+vcgencmd get_throttled                     # 0x0 = the Pi's power has been fine
+
+# 2. Stop everything and unmount (it may take a few minutes).
+sudo systemctl stop survive-dashboard kiwix kolibri jellyfin calibre-web ollama martin-tiles survive-meshtastic survive-meshcore
+sudo timeout 90 umount /mnt/survive || sudo umount -l /mnt/survive
+```
+
+3. **Unplug the drive's USB cable from the Pi.** With the power off, press the
+   SSD firmly into its dock or enclosure. Plug back into a **blue** port.
+   - If the cable's USB-C plug goes into a small USB-A adapter, try it the
+     other way up: many adapters carry USB 3 in one orientation only and
+     silently fall back to USB 2 in the other.
+4. Check that the drive is back, read from it without writing, and ask the
+   SSD about itself:
+
+```bash
+lsblk -o NAME,SIZE,MODEL,TRAN              # the real size again, not 0B
+sudo umount /mnt/survive 2>/dev/null       # the Pi remounts it by itself on plug-in
+sudo head -c 4G /dev/sda > /dev/null && echo READ OK || echo READ FAILED
+sudo smartctl -a /dev/sda                  # NVMe in a JMicron dock: add  -d sntjmicron
+```
+
+5. If it reads, check the filesystem and bring everything back:
+
+```bash
+sudo e2fsck -f -p /dev/sda                 # the SOURCE that `findmnt /mnt/survive` showed
+sudo mount /mnt/survive
+bash scripts/update.sh --no-pull
+```
+
+Reading the result: `smartctl` shows `PASSED` with no media errors, and the
+drive works again after re-seating — suspect the dock. Open push-in docks are
+made for occasional copying, not for running all day; a closed enclosure with
+a screw or latch holding the SSD, and its own USB 3 cable, is the lasting fix.
+A high `Unsafe Shutdowns` count in `smartctl` is the SSD recording each time
+it lost power without warning. If the drive still goes silent in a different
+enclosure on a different cable, it is the SSD.
 
 ---
 

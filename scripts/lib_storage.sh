@@ -49,6 +49,34 @@ storage_disk_name() {
     esac
 }
 
+# The whole-disk name to examine: $SURVIVE_STORAGE_DISK when set (tests),
+# else the disk behind path $1.
+storage_disk_for() {
+    if [[ -n "${SURVIVE_STORAGE_DISK:-}" ]]; then echo "$SURVIVE_STORAGE_DISK"; else storage_disk_name "$1"; fi
+}
+
+# Reads a kernel log on stdin. True when it shows disk $1 going SILENT rather
+# than reporting a bad spot: commands timing out, "not ready", or the disk's
+# size dropping to zero. Seen on a real Pi with an NVMe SSD in a USB dock:
+# the dock's chip kept answering while the SSD behind it had lost contact,
+# so every read failed — including sector 0 — and SMART on the SSD was clean.
+# That is the dock, cable or power far more often than the drive's memory.
+kernel_log_shows_disk_offline() {
+    grep -qE "\[$1\] .*(Unit Not Ready|timing out command|Read Capacity\([0-9]+\) failed)|(^|[^a-z0-9])$1: detected capacity change from [0-9]+ to 0( |\$)"
+}
+
+# Negotiated USB speed in Mb/s of disk $1 (480 = USB 2, 5000+ = USB 3), or
+# nothing when it is not a USB disk. $SURVIVE_SYSFS overrides /sys (tests).
+disk_usb_speed() {
+    local sys="${SURVIVE_SYSFS:-/sys}" p
+    p=$(readlink -f "$sys/block/$1/device" 2>/dev/null) || return 0
+    while [[ "$p" == "$sys"/* ]]; do
+        if [[ -r "$p/speed" ]]; then cat "$p/speed"; return 0; fi
+        p=$(dirname "$p")
+    done
+    return 0
+}
+
 # Mount options of the filesystem holding path $1 ("" when unknown).
 storage_mount_opts() {
     findmnt -no OPTIONS --target "$1" 2>/dev/null | head -1 || true

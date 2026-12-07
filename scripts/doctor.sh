@@ -110,19 +110,48 @@ if mountpoint -q "$STORAGE_PATH" 2>/dev/null || [[ -d "$STORAGE_PATH/zim" ]]; th
     (( st_free_mb < 5120 )) && bad "The storage drive has only ${st_free_mb} MB free" \
         "bash ai/setup_ollama.sh check   # then 'ollama rm <model>' for ones marked TOO LARGE"
     mountpoint -q "$STORAGE_PATH" 2>/dev/null || note "$STORAGE_PATH is a plain folder, not a mounted drive"
-    # Read/write errors reported by the disk itself. Repeats on the SAME few
-    # sectors mean unreadable areas on the drive (it is failing, or lost data
-    # in a power cut); errors scattered everywhere with USB resets mean the
-    # cable, enclosure or power. Either way: back up first, repair second.
-    disk=$(storage_disk_name "$STORAGE_PATH")
+    # Read/write errors reported by the disk itself, since boot. Three cases
+    # that need different advice:
+    #   * the disk went SILENT (timeouts, "not ready", size 0): the dock,
+    #     cable or power, far more often than the drive's memory;
+    #   * repeats on the SAME few sectors: unreadable areas on the drive;
+    #   * a drive that went silent, came back, and has been quiet and
+    #     writable since: history, not a current fault — the kernel log keeps
+    #     the lines until the next reboot, and reporting them as a failure
+    #     forever would teach people to ignore this report. Bad sectors get no
+    #     such amnesty: they only complain when read, so quiet proves nothing.
+    disk=$(storage_disk_for "$STORAGE_PATH")
     if [[ -n "$disk" ]]; then
-        io_lines=$(jctl -k -b --no-pager | grep "I/O error, dev $disk" || true)
+        klog=$(jctl -k -b --no-pager || true)
+        io_lines=$(printf '%s\n' "$klog" | grep "I/O error, dev $disk" || true)
         if [[ -n "$io_lines" ]]; then
             io_count=$(printf '%s\n' "$io_lines" | wc -l)
             io_sectors=$(printf '%s\n' "$io_lines" | grep -o 'sector [0-9]*' | sort -u | wc -l)
-            bad "The drive (/dev/$disk) reported $io_count read/write error(s) since boot, on $io_sectors different sector(s) — it has unreadable areas or is failing" \
-                "copy notes/, shared/ and .map_pins.db off the drive NOW, then see \"Storage drive is read-only\" in docs/TROUBLESHOOTING.md"
-            printf '%s\n' "$io_lines" | grep -o 'sector [0-9]*' | sort | uniq -c | sort -rn | head -5 | sed 's/^/        errors per /'
+            io_recent=$(jctl -k -b --no-pager --since "-30min" | grep -c "I/O error, dev $disk" || true)
+            io_last=$(printf '%s\n' "$io_lines" | tail -1 | awk '{print $1, $2, $3}')
+            went_offline=false
+            if printf '%s\n' "$klog" | kernel_log_shows_disk_offline "$disk"; then went_offline=true; fi
+            if [[ "$went_offline" == "true" && "${io_recent:-0}" == "0" ]] && ! storage_is_readonly "$STORAGE_PATH"; then
+                note "The drive (/dev/$disk) stopped answering earlier since boot ($io_count failed read/write(s), last: $io_last). None in the last 30 minutes and it is writable now."
+                echo "        A drive going silent is usually the dock/enclosure, cable or power, not a bad spot on the drive."
+                echo "        If it happens again, see \"The drive stops answering\" in docs/TROUBLESHOOTING.md."
+                echo "        (This note clears at the next reboot.)"
+            elif [[ "$went_offline" == "true" ]]; then
+                bad "The drive (/dev/$disk) stopped answering ($io_count failed read/write(s) since boot) — usually the dock/enclosure, cable or power rather than the drive itself" \
+                    "see \"The drive stops answering\" in docs/TROUBLESHOOTING.md (do not run fsck while it is silent)"
+            else
+                bad "The drive (/dev/$disk) reported $io_count read/write error(s) since boot, on $io_sectors different sector(s) — it has unreadable areas or is failing" \
+                    "copy notes/, shared/ and .map_pins.db off the drive NOW, then see \"The drive reports I/O errors\" in docs/TROUBLESHOOTING.md"
+                printf '%s\n' "$io_lines" | grep -o 'sector [0-9]*' | sort | uniq -c | sort -rn | head -5 | sed 's/^/        errors per /'
+            fi
+        fi
+        # A USB 3 drive that negotiated USB 2 works, ten times slower — and it
+        # means a black port, a USB 2 cable, or a USB-C adapter the wrong way up.
+        usb_speed=$(disk_usb_speed "$disk")
+        if [[ "$usb_speed" == "480" ]]; then
+            note "The storage drive is connected at USB 2 speed (480 Mb/s), about ten times slower than USB 3."
+            echo "        Use a blue USB port. If its USB-C plug goes into an adapter, turn the plug over (many adapters"
+            echo "        carry USB 3 one way up only), or use a cable marked SS / USB 3.  Check: lsusb -t"
         fi
     fi
     if storage_is_readonly "$STORAGE_PATH"; then
