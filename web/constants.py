@@ -51,7 +51,9 @@ CONTENT_BUDGET_GB = 800  # target total content size in GB
 # Gutenberg library (~207 GB) is a ZIM (zim/books/gutenberg_*.zim), so it is
 # counted under "Wikipedia, Gutenberg & ZIM"; the separate "E-Books (EPUB)"
 # row measures only the small curated EPUB folder (books/). Likewise Khan
-# Academy now ships as a ZIM (zim/education/), counted under the kiwix row.
+# Academy ships as a ZIM (zim/education/, ~170 GB), counted under the kiwix
+# row; the "kolibri" row is the interactive courses kolibri_content.sh imports
+# (CK-12, PhET — and Khan Academy's Kolibri channel only when there is no ZIM).
 DOWNLOAD_CATEGORIES = [
     # id      = the run_category name in download/download_all.sh (must match)
     # script  = the download/ script that fetches it (used to tell whether a
@@ -67,7 +69,7 @@ DOWNLOAD_CATEGORIES = [
      "script": "books_pdfs.sh"},
     {"id": "maps",          "name": "Offline Maps",        "budget_gb": 70,  "dir": "maps",
      "script": "maps.sh"},
-    {"id": "kolibri",       "name": "Khan Academy (Kolibri)", "budget_gb": 200, "dir": "kolibri",
+    {"id": "kolibri",       "name": "Kolibri Courses (CK-12, PhET)", "budget_gb": 10, "dir": "kolibri",
      "script": "kolibri_content.sh", "probe": "kolibri/content/storage"},
     {"id": "gaps",          "name": "Expert Gap Content",  "budget_gb": 15,  "dir": "pdfs",
      "script": "gaps_content.sh"},
