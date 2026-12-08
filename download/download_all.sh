@@ -6,7 +6,7 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-_CONF="$REPO_DIR/config/survive.conf"
+_CONF="${SURVIVE_CONF:-$REPO_DIR/config/survive.conf}"
 [[ -f "$_CONF" ]] || _CONF="${_CONF}.example"   # fall back to shipped defaults
 if [[ ! -f "$_CONF" ]]; then echo "[WARN] Config not found at $_CONF -- using defaults" >&2; else source "$_CONF"; fi
 
@@ -66,8 +66,9 @@ check_disk_space() {
     AVAILABLE_GB=$(df -BG "$STORAGE_PATH" | tail -1 | awk '{print $4}' | tr -d 'G')
     BUDGET_GB="${SURVIVE_BUDGET_GB:-800}"
     info "Available: ${AVAILABLE_GB}GB | Budget: ${BUDGET_GB}GB"
-    if [[ "$AVAILABLE_GB" -lt 50 ]]; then
-        error "Less than 50GB free on $STORAGE_PATH. Aborting."
+    local min_free_gb="${SURVIVE_MIN_FREE_GB:-50}"
+    if [[ "$AVAILABLE_GB" -lt "$min_free_gb" ]]; then
+        error "Less than ${min_free_gb}GB free on $STORAGE_PATH. Aborting."
         exit 1
     fi
 }
@@ -98,9 +99,12 @@ print_budget() {
     [[ "${CONTENT_WIKIBOOKS:-Y}" =~ [Yy] ]]       && printf "%-40s %10s\n" "Wikibooks + Wikivoyage" "~5 GB"
     [[ "${CONTENT_IFIX:-Y}" =~ [Yy] ]]            && printf "%-40s %10s\n" "iFixit repair guides" "~5 GB"
     [[ "${CONTENT_STACKEXCHANGE:-Y}" =~ [Yy] ]]   && printf "%-40s %10s\n" "Stack Exchange" "~80 GB"
-    [[ "${CONTENT_GUTENBERG:-Y}" =~ [Yy] ]]       && printf "%-40s %10s\n" "Project Gutenberg" "~60 GB"
-    printf "%-40s %10s\n" "Khan Academy (ZIM, Wikipedia tab)" "~170 GB"
-    [[ "${CONTENT_KOLIBRI:-Y}" =~ [Yy] ]]         && printf "%-40s %10s\n" "Kolibri courses (CK-12, PhET)" "~8 GB"
+    [[ "${CONTENT_GUTENBERG:-Y}" =~ [Yy] ]]       && printf "%-40s %10s\n" "Project Gutenberg" "~210 GB"
+    if [[ "${CONTENT_KOLIBRI:-Y}" =~ [Yy] ]]; then
+        printf "%-40s %10s\n" "Khan Academy, CK-12, PhET (Kolibri)" "~75 GB"
+    else
+        printf "%-40s %10s\n" "Khan Academy (ZIM)" "~170 GB"
+    fi
     [[ "${CONTENT_VIDEOS:-Y}" =~ [Yy] ]]          && printf "%-40s %10s\n" "Survival Videos" "~150 GB"
     [[ "${CONTENT_MAPS:-Y}" =~ [Yy] ]]            && printf "%-40s %10s\n" "OpenStreetMap World" "~70 GB"
     [[ "${CONTENT_PDFS:-Y}" =~ [Yy] ]]            && printf "%-40s %10s\n" "PDFs + Manuals" "~20 GB"
@@ -144,9 +148,11 @@ main() {
         if run_or_dry bash "$REPO_DIR/download/$script" --storage "$STORAGE_PATH" "$@"; then
             [[ "$DRY_RUN" == "true" ]] || mark_done "$name"
         else
-            warn "$name download failed — rerun with --resume to retry just the rest"
+            warn "$name did not finish — its own messages above say what is missing"
+            FAILED_CATEGORIES+=("$name")
         fi
     }
+    local FAILED_CATEGORIES=()
 
     RESUME_FLAG=()
     [[ "$RESUME" == "true" ]] && RESUME_FLAG=(--resume)
@@ -166,6 +172,17 @@ main() {
     # newly downloaded files on the next /search.
     rm -f "$STORAGE_PATH/.search_index.db"
 
+    # Say what happened. This used to print "Download Complete — All selected
+    # content downloaded" straight after "<category> download failed".
+    if (( ${#FAILED_CATEGORIES[@]} > 0 )); then
+        section "Download finished — NOT everything was downloaded"
+        df -h "$STORAGE_PATH"
+        warn "Incomplete: ${FAILED_CATEGORIES[*]}"
+        for _cat in "${FAILED_CATEGORIES[@]}"; do
+            info "Retry it with: bash download/download_all.sh --only $_cat"
+        done
+        return 1
+    fi
     section "Download Complete"
     df -h "$STORAGE_PATH"
     success "All selected content downloaded to $STORAGE_PATH"

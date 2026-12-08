@@ -5,12 +5,13 @@
 # Imports interactive courses into Kolibri (the dashboard's Education tab):
 #   - CK-12                          textbooks + exercises          (~7 GB)
 #   - PhET Interactive Simulations   science/maths simulations      (~1 GB)
-#   - Khan Academy (US curriculum)   videos + exercises             (~68 GB)
+#   - Khan Academy (US curriculum)   videos + exercises             (~64 GB)
 #
-# Khan Academy is ALSO downloaded as a ZIM by kiwix_content.sh (~170 GB, read
-# through the Wikipedia/Kiwix tab). To avoid storing it twice, the Kolibri
-# copy is skipped when that ZIM is on the drive. Override in survive.conf:
-#   KOLIBRI_KHAN="Y"   always import it       KOLIBRI_KHAN="N"   never
+# Khan Academy also exists as a ~170 GB ZIM. It is stored ONCE: this script
+# imports it unless that ZIM is already on the drive, and kiwix_content.sh
+# fetches the ZIM only when Kolibri is not going to carry it (not installed,
+# CONTENT_KOLIBRI=N, or KOLIBRI_KHAN=N). Override in survive.conf:
+#   KOLIBRI_KHAN="Y"   import it even if the ZIM is here      "N"   never
 #
 # The channel ids below are real ids from Kolibri Studio — check one with:
 #   curl https://studio.learningequality.org/api/public/v1/channels/lookup/<id>
@@ -174,7 +175,7 @@ for entry in "${CHANNELS[@]}"; do
             *)  if khan_zim_present; then
                     info "$ch_name: skipped — Khan Academy is already on this drive as a ZIM"
                     info "  (open it from the Wikipedia tab). To also have it inside Kolibri,"
-                    info "  set KOLIBRI_KHAN=\"Y\" in config/survive.conf and run this again (~68 GB)."
+                    info "  set KOLIBRI_KHAN=\"Y\" in config/survive.conf and run this again (~64 GB)."
                     continue
                 fi ;;
         esac

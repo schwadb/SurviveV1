@@ -6,7 +6,7 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-_CONF="$REPO_DIR/config/survive.conf"
+_CONF="${SURVIVE_CONF:-$REPO_DIR/config/survive.conf}"
 [[ -f "$_CONF" ]] || _CONF="${_CONF}.example"   # fall back to shipped defaults
 if [[ ! -f "$_CONF" ]]; then echo "[WARN] Config not found at $_CONF -- using defaults" >&2; else source "$_CONF"; fi
 
@@ -80,7 +80,24 @@ resolve_zim_url() {
     echo "$dir/$latest"
 }
 
+#
+# download_zim NEVER fails the script. Under `set -e` a bare call that
+# returned 1 ended the whole run at the first title that could not be fetched
+# — so one archive too big for the drive silently hid every title listed after
+# it (they were never attempted, never registered, never reported), and the
+# summary + `exit 2` at the end of main() was unreachable. Failures are
+# recorded in $FAILED_LOG; main() turns a non-empty log into the exit status.
 download_zim() {
+    local before after
+    before=$(wc -l < "$FAILED_LOG" 2>/dev/null || echo 0)
+    if ! _download_zim "$@"; then
+        after=$(wc -l < "$FAILED_LOG" 2>/dev/null || echo 0)
+        (( after > before )) || mark_failed "$1" "download failed"
+    fi
+    return 0
+}
+
+_download_zim() {
     local name="$1"
     local url="$2"
     local dest_dir="$3"
@@ -259,7 +276,7 @@ download_zim() {
 
 # ── Kiwix catalog (use latest available) ─────────────────────────────────────
 # URLs point to the Kiwix download mirror. Date-stamped ZIMs auto-resolve to latest.
-KIWIX_MIRROR="https://download.kiwix.org/zim"
+KIWIX_MIRROR="${SURVIVE_KIWIX_MIRROR:-https://download.kiwix.org/zim}"
 
 # ── Wikipedia ─────────────────────────────────────────────────────────────────
 dl_wikipedia() {
@@ -354,11 +371,54 @@ dl_gutenberg() {
 }
 
 # ── Khan Academy (Kiwix version) ──────────────────────────────────────────────
+# Khan Academy exists twice: this ZIM (~170 GB) and a Kolibri channel (~64 GB,
+# with the interactive exercises) imported by kolibri_content.sh. Storing both
+# costs ~235 GB, and the ZIM alone does not fit beside the rest on a 1 TB
+# drive. So the ZIM is fetched only when Kolibri is NOT going to carry Khan
+# Academy. kolibri_content.sh applies the mirror-image rule (it skips its copy
+# when this ZIM is on the drive), so there is always exactly one.
+KHAN_KOLIBRI_ID="c9d7f950ab6b5a1199e3d6c10d7f0103"
+
+# True when Kolibri already holds Khan Academy WITH its lessons (a channel
+# whose content was never imported has total_resource_count NULL).
+khan_in_kolibri() {
+    local db="$STORAGE_PATH/kolibri/db.sqlite3"
+    [[ -f "$db" ]] || return 1
+    python3 - "$db" "$KHAN_KOLIBRI_ID" <<'PY' 2>/dev/null
+import sqlite3
+import sys
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=5)
+row = con.execute(
+    "SELECT total_resource_count FROM content_channelmetadata WHERE id = ?",
+    (sys.argv[2],)).fetchone()
+sys.exit(0 if row and (row[0] or 0) > 0 else 1)
+PY
+}
+
+# True when Khan Academy is, or is about to be, delivered through Kolibri.
+khan_via_kolibri() {
+    case "${KOLIBRI_KHAN:-auto}" in [Nn]*) return 1 ;; esac
+    khan_in_kolibri && return 0
+    [[ "${CONTENT_KOLIBRI:-Y}" =~ [Yy] ]] || return 1
+    [[ -n "${SURVIVE_KOLIBRI_BIN:-}" ]] && { [[ -x "$SURVIVE_KOLIBRI_BIN" ]]; return; }
+    command -v kolibri >/dev/null 2>&1 \
+        || [[ -x "${SURVIVE_OPT_DIR:-/opt/survive}/venv/bin/kolibri" ]]
+}
+
 dl_khan() {
     [[ -n "$ONLY_PACKAGE" ]] && [[ "$ONLY_PACKAGE" != "khan" ]] && return
 
-    info "=== Khan Academy (Kiwix mini versions) ==="
-    # Note: Full Khan Academy via Kolibri is preferred. These are smaller ZIM versions.
+    info "=== Khan Academy ==="
+    # A ZIM that is already here (complete or part-way) is finished/kept as
+    # usual; `--only khan` is an explicit request for the ZIM.
+    if [[ "$ONLY_PACKAGE" != "khan" ]] \
+       && [[ -z "$(find "$ZIM_DIR" -type f -name 'khanacademy_en_*.zim*' -print -quit 2>/dev/null)" ]] \
+       && khan_via_kolibri; then
+        info "[Khan Academy EN] Not downloading the ~170 GB archive: Khan Academy is"
+        info "[Khan Academy EN] delivered through Kolibri (the Education tab, ~64 GB)."
+        info "[Khan Academy EN] To fetch the archive too: bash download/kiwix_content.sh --only khan"
+        return 0
+    fi
     download_zim "Khan Academy EN" \
         "$KIWIX_MIRROR/other/khanacademy_en_all_2023-03.zim" \
         "$ZIM_DIR/education"
