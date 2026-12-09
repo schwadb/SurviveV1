@@ -43,7 +43,7 @@ read -rp "  Wikipedia EN (no pictures, ~20GB)?    [y/N]: " DL_WIKIPEDIA_NOPIC
 read -rp "  Wikibooks + Wikivoyage (~5GB)?        [Y/n]: " DL_WIKIBOOKS
 read -rp "  Stack Exchange (DIY,Medical,etc ~80GB)? [Y/n]: " DL_STACKEXCHANGE
 read -rp "  Project Gutenberg books (~60GB)?      [Y/n]: " DL_GUTENBERG
-read -rp "  Kolibri courses: CK-12, PhET (~8GB)?  [Y/n]: " DL_KOLIBRI
+read -rp "  Khan Academy, CK-12, PhET (~75GB)?    [Y/n]: " DL_KOLIBRI
 read -rp "  Survival/homesteading videos (~150GB)? [Y/n]: " DL_VIDEOS
 read -rp "  OpenStreetMap offline maps (~70GB)?   [Y/n]: " DL_MAPS
 read -rp "  Curated PDFs/manuals (~20GB)?         [Y/n]: " DL_PDFS

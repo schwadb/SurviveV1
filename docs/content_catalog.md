@@ -172,7 +172,7 @@ Complete list of all downloadable content with sources and sizes.
 | Stack Exchange | 10 GB | 80 GB (all topics) |
 | Books (Gutenberg) | 5 GB | 60 GB |
 | Videos | 30 GB | 150 GB |
-| Education (Khan Academy ZIM + Kolibri courses) | 8 GB (Kolibri only) | 180 GB |
+| Education (Kolibri: Khan Academy, CK-12, PhET) | 8 GB (without Khan Academy) | 75 GB |
 | Maps | 5 GB | 70 GB |
 | PDFs/Manuals | 5 GB | 20 GB |
 | AI Models | 3 GB | 50 GB |

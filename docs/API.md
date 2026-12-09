@@ -132,7 +132,7 @@ curl http://localhost:8080/api/downloads
     {"id": "kiwix", "name": "Wikipedia, Gutenberg & ZIM", "budget_gb": 600,
      "size_gb": 456.7, "measured": true, "has_content": true,
      "status": "partial"},
-    {"id": "kolibri", "name": "Kolibri Courses (CK-12, PhET)", "budget_gb": 10,
+    {"id": "kolibri", "name": "Education: Khan Academy, CK-12, PhET", "budget_gb": 80,
      "size_gb": null, "measured": false, "has_content": false,
      "status": "pending"}
   ],
