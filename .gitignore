@@ -15,6 +15,7 @@ env/
 
 # Secrets / generated keys
 config/.secret_key
+config/.secret_key.lock
 config/.admin_password
 config/*.secret
 .env
