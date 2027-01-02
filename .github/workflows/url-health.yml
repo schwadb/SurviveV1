@@ -18,17 +18,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Extract and HEAD every http(s) URL in download/, setup/, sync/
+      - name: Check every public URL in the download and setup scripts
         id: check
         shell: bash
         run: |
           set -u
           mkdir -p .url_health
-          # Pull every http/https URL from scripts; strip quotes/backticks.
-          grep -rhoE 'https?://[A-Za-z0-9._~:/?#\[\]@!$&'"'"'()*+,;=%-]+' \
-              download/ setup/ sync/ scripts/ config/ 2>/dev/null \
-            | sed -E 's/[")''`]+$//' \
-            | sort -u > .url_health/urls.txt
+          bash scripts/list_download_urls.sh > .url_health/urls.txt
           wc -l .url_health/urls.txt
           fail=0
           : > .url_health/failed.txt
@@ -56,6 +52,7 @@ jobs:
         with:
           name: url-health-report
           path: .url_health/
+          include-hidden-files: true
           retention-days: 30
 
       - name: Open / update tracking issue on failure

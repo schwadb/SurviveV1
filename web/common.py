@@ -185,6 +185,21 @@ def _safe_walk(root: Path):
                 yield Path(dirpath) / name
 
 
+def _link_leaves(path: Path, root: Path) -> bool:
+    """Whether path is a symlink that is broken or points outside root.
+
+    /serve refuses such links, so listing them only offers a dead entry and
+    reveals the size and date of a file elsewhere on the Pi. Links that stay
+    inside root are fine."""
+    if not path.is_symlink():
+        return False
+    try:
+        path.resolve(strict=True).relative_to(root.resolve())
+    except (OSError, ValueError, RuntimeError):
+        return True
+    return False
+
+
 _READONLY_MOUNT_FLAGS = {"ro", "emergency_ro"}
 
 

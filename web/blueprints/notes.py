@@ -15,7 +15,7 @@ from flask import Blueprint, abort, redirect, render_template, request, url_for
 from werkzeug.utils import secure_filename
 
 import textutils
-from common import _admin_required, _free_bytes
+from common import _admin_required, _free_bytes, _link_leaves
 from settings import FREE_SPACE_MARGIN, STORAGE_PATH
 from extensions import limiter
 
@@ -171,7 +171,7 @@ def _shared_listing() -> list:
     if not SHARED_DIR.is_dir():
         return items
     for entry in SHARED_DIR.iterdir():
-        if entry.name.startswith("."):
+        if entry.name.startswith(".") or _link_leaves(entry, STORAGE_PATH):
             continue
         try:
             st = entry.stat()
