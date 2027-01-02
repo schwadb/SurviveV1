@@ -70,7 +70,7 @@ def test_listings_skip_broken_and_escaping_links(client, linked_storage, path):
 
 def _service_command():
     unit = (REPO / "systemd" / "survive-dashboard.service").read_text()
-    command = re.search(r"^ExecStart=(.*(?:\\\n.*)*)", unit, re.M).group(1)
+    command = re.search(r"^ExecStart=((?:.*\\\n)*.*)", unit, re.M).group(1)
     return shlex.split(command.replace("\\\n", " "))[1:]
 
 
