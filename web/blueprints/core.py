@@ -17,7 +17,7 @@ from flask import (
 )
 
 from blueprints.notes import _search_notes
-from common import _safe_walk, check_all_services, get_storage_info
+from common import _link_leaves, _safe_walk, check_all_services, get_storage_info
 from settings import BUILD_ID, CAPTIVE_REDIRECT, STORAGE_PATH
 from constants import CATEGORIES
 from extensions import limiter
@@ -62,6 +62,8 @@ def category(cat_id):
         for d in search_dirs:
             if d.exists():
                 for f in _safe_walk(d):
+                    if _link_leaves(f, STORAGE_PATH):
+                        continue
                     files.append({
                         "name": f.stem,
                         "filename": f.name,
@@ -93,9 +95,14 @@ def browse_files():
     items = []
     try:
         for item in sorted(browse_dir.iterdir()):
-            if item.name.startswith("."):
+            if item.name.startswith(".") or _link_leaves(item, storage_root):
                 continue
-            stat = item.stat()
+            try:
+                stat = item.stat()
+            except OSError as e:
+                # One unreadable entry must not take the whole page down.
+                logging.warning("browse_files skipped %s: %s", item, e)
+                continue
             items.append({
                 "name": item.name,
                 "is_dir": item.is_dir(),
@@ -142,6 +149,8 @@ def apps_page():
         if not pdir.exists():
             continue
         for f in sorted(_safe_walk(pdir), key=lambda p: p.name):
+            if _link_leaves(f, STORAGE_PATH):
+                continue
             try:
                 size_mb = round(f.stat().st_size / (1024 * 1024), 1)
             except OSError:
